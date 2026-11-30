@@ -23,6 +23,7 @@ import android.view.View
 import java.util.Arrays
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -32,25 +33,22 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Full-screen renderer for the whole calibration sequence.
+ * Full-screen renderer for the 150 s calibration sequence.
  *
- * Each frame the current scene (benchmark UI or fake recovery screen) is recorded into a
- * [Picture]. It is then composited one of two ways:
- *  - "direct": the picture is drawn crisp, and only the torn bands are re-drawn displaced
- *    (phases 0, 1 and 3).
- *  - "sliced": the picture is rasterised into a half-resolution capture bitmap, some rows are
- *    pixel-sorted, and the whole frame is re-assembled from 6–28 px horizontal slices that shift,
- *    smear, wrap and get chromatic offsets (phase 2 and short glitch bursts).
+ * Each frame the current scene (benchmark UI, thermal-kill collapse, or fake recovery screen) is
+ * recorded into a [Picture], then composited "direct" (crisp with displaced tear bands) or "sliced"
+ * (rebuilt from a half-resolution capture into 6–28 px horizontal slices that shift, smear, wrap
+ * and get chromatic offsets, with real luminance pixel-sorting).
  *
- * Live inputs:
- *  - [audioLevel]: the engine's live PCM peak scales slice/tear displacement and scanline density.
- *  - [setMotion]: accelerometer tilt steers the RGB aberration vector and smear direction;
- *    shaking adds tears.
- *  - [triggerBlackout]: momentary blackout (proximity sensor covered).
+ * On top of the composite the renderer draws elements that must stay readable: a simulated status
+ * bar, stacking crash pop-ups (up to 16), phantom "TOUCH_GHOST" ripples, false-calm banners, the
+ * fake ANR card and live scanlines.
  *
- * Frame pacing is smooth (vsync) in phase 0 and deliberately irregular in phase 2.
- * Touch drags add "tears" under the finger. A 4-tap hidden escape lives in the top-left corner.
- * Nothing here touches the system: it is all pixels on a View.
+ * Live inputs: [audioLevel] (engine PCM peak) scales tear width and scanline density; [setMotion]
+ * (accelerometer) steers the RGB aberration and smear direction and shake adds tears; [onShake]
+ * spawns a pop-up and boosts slicing; [triggerBlackout] blacks the screen momentarily.
+ *
+ * Everything is pixels inside this View's own window. Nothing touches the system or other apps.
  */
 class ChaosCanvasView @JvmOverloads constructor(
     context: Context,
@@ -107,6 +105,8 @@ class ChaosCanvasView @JvmOverloads constructor(
     private var manufacturerLabel = "ANDROID"
     private var panelHz = 60f
     private var baseTempC = 31f
+    private var batteryPercent = 76
+    private var charging = false
     private var recoveryLines: List<String> = emptyList()
 
     // ---- frame timing ----
@@ -126,6 +126,7 @@ class ChaosCanvasView @JvmOverloads constructor(
     private var chromaDirX = 1f
     private var chromaDirY = 0f
     private var blackoutUntil = 0L
+    private var shakeBoostUntil = 0L
 
     // ---- scene recording / capture ----
     private val picture = Picture()
@@ -134,7 +135,7 @@ class ChaosCanvasView @JvmOverloads constructor(
     private var rowBuf = IntArray(0)
     private var keyBuf = LongArray(0)
 
-    // ---- tears (touch + back + scripted) ----
+    // ---- tears ----
     private val tears = Array(MAX_TEARS) { Tear() }
     private var tearCursor = 0
     private var tearDxOut = 0f
@@ -157,12 +158,40 @@ class ChaosCanvasView @JvmOverloads constructor(
     private val sortDescending = BooleanArray(MAX_SORT)
     private var sortCount = 0
 
-    // ---- ripples (touch-response test) ----
+    // ---- breakdown geometry (cracked LCD + stuck blocks), generated once per size ----
+    private var breakdownW = 0
+    private var breakdownH = 0
+    private val crackPath = Path()
+    private val blockX = FloatArray(MAX_BLOCKS)
+    private val blockY = FloatArray(MAX_BLOCKS)
+    private val blockW = FloatArray(MAX_BLOCKS)
+    private val blockH = FloatArray(MAX_BLOCKS)
+    private val blockColor = IntArray(MAX_BLOCKS)
+    private var blockCount = 0
+
+    // ---- ripples (real touch) ----
     private val rippleX = FloatArray(MAX_RIPPLES)
     private val rippleY = FloatArray(MAX_RIPPLES)
     private val rippleBorn = LongArray(MAX_RIPPLES)
     private var rippleCursor = 0
     private var lastRippleAt = 0L
+
+    // ---- phantom "ghost" touches ----
+    private val ghostX = FloatArray(MAX_GHOSTS)
+    private val ghostY = FloatArray(MAX_GHOSTS)
+    private val ghostBorn = LongArray(MAX_GHOSTS)
+    private var ghostCursor = 0
+    private var nextGhostAt = 0L
+
+    // ---- stacking pop-ups ----
+    private val popupBorn = LongArray(MAX_POPUPS)
+    private val popupX = FloatArray(MAX_POPUPS)
+    private val popupY = FloatArray(MAX_POPUPS)
+    private val popupAngle = FloatArray(MAX_POPUPS)
+    private val popupText = IntArray(MAX_POPUPS)
+    private val popupActive = BooleanArray(MAX_POPUPS)
+    private var popupCursor = 0
+    private var nextPopupAt = 0L
 
     // ---- touch ----
     private var trackingPointerId = INVALID_POINTER
@@ -170,7 +199,7 @@ class ChaosCanvasView @JvmOverloads constructor(
     private var lastTouchY = 0f
     private var lastMoveEventTime = 0L
     private var dragTravel = 0f
-    private val frictionStepPx = max(36f, 12f * dp) // ≈36 px on most phones
+    private val frictionStepPx = max(36f, 12f * dp)
     private var lastHeavyTearAt = 0L
     private var escapeTaps = 0
     private var lastEscapeTapAt = 0L
@@ -204,8 +233,23 @@ class ChaosCanvasView @JvmOverloads constructor(
     private val monoPaint = textPaint(12f, MUTED, Typeface.MONOSPACE)
     private val tempPaint = textPaint(28f, TEXT, Typeface.DEFAULT_BOLD)
     private val warnPaint = textPaint(26f, RED, Typeface.create(Typeface.MONOSPACE, Typeface.BOLD))
+    private val statusPaint = textPaint(12f, STATUS_TEXT, Typeface.DEFAULT_BOLD)
     private val dialogTitlePaint = textPaint(20f, DIALOG_TEXT, Typeface.DEFAULT)
     private val dialogItemPaint = textPaint(16f, DIALOG_TEXT, Typeface.DEFAULT)
+    private val popupTitlePaint = textPaint(13f, DIALOG_TEXT, Typeface.DEFAULT_BOLD)
+    private val popupBodyPaint = textPaint(12f, 0xFFC7CDD4.toInt(), Typeface.DEFAULT)
+    private val popupBtnPaint = textPaint(13f, CYAN, Typeface.DEFAULT_BOLD).apply { textAlign = Paint.Align.CENTER }
+    private val ghostPaint = textPaint(9f, 0xFF66FFD0.toInt(), Typeface.MONOSPACE)
+    private val bannerPaint = textPaint(22f, MINT, Typeface.create("sans-serif", Typeface.BOLD)).apply {
+        textAlign = Paint.Align.CENTER
+    }
+    private val bannerSubPaint = textPaint(12f, MUTED, Typeface.MONOSPACE).apply { textAlign = Paint.Align.CENTER }
+    private val shutdownPaint = textPaint(26f, Color.WHITE, Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)).apply {
+        textAlign = Paint.Align.CENTER
+    }
+    private val countdownPaint = textPaint(120f, Color.WHITE, Typeface.create("sans-serif", Typeface.BOLD)).apply {
+        textAlign = Paint.Align.CENTER
+    }
     private val recoveryTextPaint = textPaint(18f, 0xFFE0E0E0.toInt(), Typeface.DEFAULT).apply {
         textAlign = Paint.Align.CENTER
     }
@@ -262,6 +306,8 @@ class ChaosCanvasView @JvmOverloads constructor(
         panelHz = if (snapshot.refreshRateHz > 1f) snapshot.refreshRateHz else 60f
         val temp = snapshot.batteryTempC
         baseTempC = if (!temp.isNaN() && temp in 10f..55f) temp else 31f
+        batteryPercent = if (snapshot.batteryPercent in 0..100) snapshot.batteryPercent else 76
+        charging = snapshot.isCharging
         val hw = snapshot.hardware.ifBlank { "unknown" }
         val model = snapshot.model.ifBlank { "device" }
         recoveryLines = listOf(
@@ -271,14 +317,17 @@ class ChaosCanvasView @JvmOverloads constructor(
             "${snapshot.buildType}/${snapshot.buildTags}",
             "Use volume up/down and power.",
             "-- Calibration watchdog tripped on $hw",
-            String.format(Locale.US, "-- thermal_zone0: %.1fC (limit 68.0C)", baseTempC + 33f),
+            String.format(Locale.US, "-- thermal_zone0: %.1fC (limit 68.0C)", baseTempC + 37f),
             "Supported API: 3",
+            "[    0.000] mdss_dsi_panel: link training failed",
             "Finding update package...",
             "Opening update package...",
             "Verifying update package...",
             "E:footer is wrong",
             "E:Signature verification failed",
+            "E:Failed to mount /cache (simulated)",
             "Installation aborted.",
+            "-- Wiping cache... (simulation only)",
             "-- Rebooting $model ($hw)...",
             "[    2.418] $hw: display pipeline reset",
             "[    2.502] mdss_fb: vsync timeout, retrying",
@@ -292,13 +341,18 @@ class ChaosCanvasView @JvmOverloads constructor(
         for (t in tears) t.life = 0f
         tearCursor = 0
         for (i in rippleBorn.indices) rippleBorn[i] = 0L
+        for (i in ghostBorn.indices) ghostBorn[i] = 0L
+        for (i in popupActive.indices) popupActive[i] = false
         sliceCount = 0
         sortCount = 0
         nextSliceRebuildAt = 0L
+        nextGhostAt = 0L
+        nextPopupAt = 0L
         snapUntil = 0L
         burstUntil = 0L
         overrideFlashUntil = 0L
         blackoutUntil = 0L
+        shakeBoostUntil = 0L
         dialogDismissed = false
         dialogVisible = false
         escapeTaps = 0
@@ -316,6 +370,8 @@ class ChaosCanvasView @JvmOverloads constructor(
         tiltX = 0f
         tiltY = 0f
         shake = 0f
+        breakdownW = 0
+        breakdownH = 0
         postInvalidateOnAnimation()
     }
 
@@ -326,17 +382,33 @@ class ChaosCanvasView @JvmOverloads constructor(
         for (t in tears) t.life = 0f
     }
 
-    /**
-     * Accelerometer input, relative to the pose at the start of the run.
-     * [x]/[y] are tilt in -1..1 (right edge down = +x, top tipped away = +y); [shakeAmount] is 0..~2.
-     */
     fun setMotion(x: Float, y: Float, shakeAmount: Float) {
         tiltX = x.coerceIn(-1f, 1f)
         tiltY = y.coerceIn(-1f, 1f)
         shake = shakeAmount.coerceIn(0f, 2f)
     }
 
-    /** Momentary blackout (proximity covered); a slice burst follows when the picture returns. */
+    /** Shake surge: spawn an extra pop-up and briefly boost slice-tear intensity. */
+    fun onShake(strength: Float) {
+        if (!running) return
+        val now = SystemClock.uptimeMillis()
+        shakeBoostUntil = now + SHAKE_BOOST_MS
+        val phase = Timeline.phaseAt(clock())
+        if (Timeline.allowsPopups(phase)) spawnPopup(now)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val s = strength.coerceIn(0.3f, 2f)
+        repeat(2 + (s * 2).toInt()) {
+            spawnTear(
+                y = rng.nextFloat() * h,
+                halfHeight = (6f + rng.nextFloat() * 20f) * dp,
+                dx = (rng.nextFloat() * 2f - 1f) * w * 0.3f * s,
+                stretch = if (rng.nextFloat() < 0.3f) 1.5f + rng.nextFloat() * 3f else 1f,
+                life = 0.6f
+            )
+        }
+    }
+
     fun triggerBlackout(durationMs: Long) {
         if (!running) return
         val now = SystemClock.uptimeMillis()
@@ -344,7 +416,6 @@ class ChaosCanvasView @JvmOverloads constructor(
         burstUntil = blackoutUntil + BURST_MS
     }
 
-    /** Back gesture intercepted: violent tear burst + "INPUT_OVERRIDDEN" flash. */
     fun triggerBackTear() {
         if (!running) return
         val now = SystemClock.uptimeMillis()
@@ -409,14 +480,15 @@ class ChaosCanvasView @JvmOverloads constructor(
         val h = height.toFloat()
         val now = SystemClock.uptimeMillis()
         val t = clock()
+        val phase = Timeline.phaseAt(t)
 
         trackFrameTiming()
         val dt = if (lastFrameUptime == 0L) 0f else ((now - lastFrameUptime).coerceIn(0L, 100L)) / 1000f
         lastFrameUptime = now
         decayTears(dt)
-
-        val phase = min(Timeline.phaseAt(t), Timeline.PHASE_RECOVERY)
+        ensureBreakdownGeometry(width, height)
         sampleLiveInputs(phase, w, h)
+        updateSchedules(now, t, phase, w, h)
 
         if (now < blackoutUntil) {
             canvas.drawColor(Color.BLACK)
@@ -424,45 +496,52 @@ class ChaosCanvasView @JvmOverloads constructor(
             return
         }
 
+        // The thermal-kill collapse owns the whole frame.
+        if (phase == Timeline.PHASE_SHUTDOWN) {
+            drawShutdownFrame(canvas, t, now, w, h)
+            if (running) scheduleNextFrame(phase, t)
+            return
+        }
+
+        // 1) Record the scene.
         val rec = picture.beginRecording(width, height)
         if (phase == Timeline.PHASE_RECOVERY) drawRecovery(rec, t, w, h) else drawBenchmark(rec, t, phase, w, h, now)
         picture.endRecording()
 
+        // 2) Composite.
         val snapping = now < snapUntil
         val bursting = now < burstUntil
         val recoveryGlitch = t >= Timeline.GLITCH_LOOP_START && t < Timeline.GLITCH_LOOP_START + RECOVERY_GLITCH_SLICE_MS
         var sliced = false
-        if (phase == Timeline.PHASE_CHAOS || snapping || bursting || recoveryGlitch) {
-            val chaos = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
+        if (Timeline.isChaosLike(phase) || snapping || bursting || recoveryGlitch) {
+            val boost = if (now < shakeBoostUntil) 0.3f else 0f
             val intensity = if (snapping || bursting || recoveryGlitch) {
                 1f
             } else {
-                (0.08f + 0.92f * chaos * chaos + shake * 0.25f).coerceAtMost(1f)
+                (chaosIntensity(t) + shake * 0.2f + boost).coerceAtMost(1f)
             }
             val invert = snapping && (now / 45L) % 2L == 0L
             sliced = composeSliced(canvas, now, intensity, invert, w, h)
         }
         if (!sliced) composeDirect(canvas, t, phase, w, h)
 
+        // 3) Crisp overlays.
         drawLiveScanlines(canvas, t, phase, w, h)
+        drawGhostTouches(canvas, now, w, h)
         if (phase == Timeline.PHASE_CHAOS) drawSystemDialog(canvas, t, w, h) else dialogVisible = false
+        drawPopups(canvas, now, w, h)
+        drawCalmBanner(canvas, t, phase, w, h)
         if (now < overrideFlashUntil) drawOverrideFlash(canvas, now, w, h)
 
         if (running) scheduleNextFrame(phase, t)
     }
 
-    /**
-     * Frame pacing: vsync-locked in phases 0–1, deliberately irregular (driver-starved) in phase 2,
-     * with occasional hitches during recovery. Touch input keeps arriving during a stall, so drags
-     * land late and in chunks, which is what makes them feel sluggish.
-     */
     private fun scheduleNextFrame(phase: Int, t: Long) {
-        val stall: Long = when (phase) {
-            Timeline.PHASE_CHAOS -> {
-                val chaos = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
+        val stall: Long = when {
+            phase == Timeline.PHASE_CHAOS || phase == Timeline.PHASE_SURGE -> {
+                val chaos = chaosIntensity(t)
                 val window = t / STARVATION_WINDOW_MS
                 when {
-                    // Long "driver starvation" hitch in some windows, rarer early on.
                     hash01(window + 901L) < 0.25f * chaos && (t % STARVATION_WINDOW_MS) < 60L ->
                         180L + (hash01(window) * 90f).toLong()
                     rng.nextFloat() < 0.12f + 0.40f * chaos ->
@@ -470,17 +549,29 @@ class ChaosCanvasView @JvmOverloads constructor(
                     else -> 0L
                 }
             }
-            Timeline.PHASE_RECOVERY -> if (rng.nextFloat() < 0.06f) 60L + rng.nextLong(120L) else 0L
+            phase == Timeline.PHASE_RECOVERY -> if (rng.nextFloat() < 0.06f) 60L + rng.nextLong(120L) else 0L
             else -> 0L
         }
         if (stall > 0L) postInvalidateDelayed(stall) else postInvalidateOnAnimation()
+    }
+
+    /** Rough chaos intensity 0..1 for a timeline position; shared shape with the engine. */
+    private fun chaosIntensity(t: Long): Float = when (Timeline.phaseAt(t)) {
+        Timeline.PHASE_CREEP -> 0.05f + 0.12f * Timeline.fraction(t, Timeline.CREEP_START, Timeline.BREAK1_START)
+        Timeline.PHASE_BREAK1 -> 0.32f + 0.48f * Timeline.fraction(t, Timeline.BREAK1_START, Timeline.CALM1_START)
+        Timeline.PHASE_CALM1 -> 0.05f
+        Timeline.PHASE_CHAOS -> 0.7f + 0.3f * Timeline.fraction(t, Timeline.CHAOS_START, Timeline.SHUTDOWN_START)
+        Timeline.PHASE_SHUTDOWN -> 1f
+        Timeline.PHASE_RECOVERY -> if (t in Timeline.GLITCH_LOOP_START until Timeline.GLITCH_LOOP_END) 1f else 0.2f
+        Timeline.PHASE_CALM2 -> 0.03f
+        Timeline.PHASE_SURGE -> 0.6f + 0.4f * Timeline.fraction(t, Timeline.SURGE_START, Timeline.REVEAL_AT)
+        else -> 0f
     }
 
     private fun sampleLiveInputs(phase: Int, w: Float, h: Float) {
         rawLevel = audioLevel().coerceIn(0f, 1f)
         liveLevel = (rawLevel * AUDIO_VISUAL_GAIN).coerceIn(0f, 1f)
 
-        // RGB aberration vector follows tilt; with the phone held still it rests horizontal.
         val mag = sqrt(tiltX * tiltX + tiltY * tiltY)
         if (mag > TILT_DEADZONE) {
             chromaDirX = tiltX / mag
@@ -490,16 +581,33 @@ class ChaosCanvasView @JvmOverloads constructor(
             chromaDirY = 0f
         }
 
-        // Shaking the phone shakes the picture apart.
-        if (phase >= Timeline.PHASE_CREEP && shake > SHAKE_THRESHOLD && rng.nextFloat() < shake * 0.35f) {
-            val strength = if (phase == Timeline.PHASE_CREEP) 0.04f else 0.25f
+        if (Timeline.isChaosLike(phase) && shake > SHAKE_THRESHOLD && rng.nextFloat() < shake * 0.35f) {
             spawnTear(
                 y = rng.nextFloat() * h,
                 halfHeight = (4f + rng.nextFloat() * 18f) * dp,
-                dx = (rng.nextFloat() * 2f - 1f + tiltX) * w * strength * shake,
+                dx = (rng.nextFloat() * 2f - 1f + tiltX) * w * 0.25f * shake,
                 stretch = 1f,
                 life = 0.5f
             )
+        }
+    }
+
+    private fun updateSchedules(now: Long, t: Long, phase: Int, w: Float, h: Float) {
+        // Pop-ups accumulate during breakdown/chaos/surge; false calms clear them.
+        if (Timeline.allowsPopups(phase)) {
+            if (now >= nextPopupAt) {
+                spawnPopup(now)
+                val chaos = chaosIntensity(t)
+                nextPopupAt = now + (1500L - (900 * chaos).toLong()) + rng.nextLong(500L)
+            }
+        } else if (phase == Timeline.PHASE_CALM1 || phase == Timeline.PHASE_CALM2 || phase == Timeline.PHASE_CLEAN) {
+            clearPopups()
+        }
+
+        // Phantom touches during mid/late chaos.
+        if ((phase == Timeline.PHASE_CHAOS || phase == Timeline.PHASE_SURGE) && now >= nextGhostAt) {
+            spawnGhost(rng.nextFloat() * w, rng.nextFloat() * h, now)
+            nextGhostAt = now + 240L + rng.nextLong(500L)
         }
     }
 
@@ -539,7 +647,6 @@ class ChaosCanvasView @JvmOverloads constructor(
             val cycle = local / SCANLINE_PERIOD_MS
             if (local % SCANLINE_PERIOD_MS < SCANLINE_FLASH_MS) {
                 scanY = hash01(cycle) * h
-                // Band width follows the live waveform.
                 val half = (2f + liveLevel * 10f) * dp
                 bandTop[n] = scanY - half
                 bandBottom[n] = scanY + half
@@ -557,7 +664,6 @@ class ChaosCanvasView @JvmOverloads constructor(
                 bandDx[n] = (hash01(cycle + 5L) - 0.5f) * 80f * dp
                 bandStretch[n] = 1f
                 n++
-                // Second, thinner band, displaced the other way.
                 val y2 = hash01(cycle + 913L) * h
                 bandTop[n] = y2 - 3f * dp
                 bandBottom[n] = y2 + 3f * dp
@@ -598,7 +704,6 @@ class ChaosCanvasView @JvmOverloads constructor(
 
     // ---------------------------------------------------------------- sliced composition
 
-    /** Returns false if the capture bitmap is unavailable (caller falls back to direct). */
     private fun composeSliced(
         canvas: Canvas,
         now: Long,
@@ -613,22 +718,18 @@ class ChaosCanvasView @JvmOverloads constructor(
         val bw = bmp.width
         val bh = bmp.height
 
-        // 1) Rasterise the scene into the low-res capture buffer.
         cc.save()
         cc.scale(bw / w, bh / h)
         cc.drawPicture(picture)
         cc.restore()
 
-        // 2) Re-roll slice layout at a jittery cadence.
         if (now >= nextSliceRebuildAt || sliceCount == 0) {
             rebuildSlices(intensity, w, h, bw, bh)
             nextSliceRebuildAt = now + 50L + rng.nextLong(90L)
         }
 
-        // 3) Pixel-sort a few rows directly in the capture.
         pixelSort(bmp)
 
-        // 4) Assemble the frame from slices.
         slicePaint.colorFilter = if (invert) invertFilter else null
         canvas.drawColor(Color.BLACK)
         dstRect.set(0f, 0f, w, h)
@@ -636,10 +737,8 @@ class ChaosCanvasView @JvmOverloads constructor(
 
         val sx = bw / w
         val sy = bh / h
-        // Tear width follows the live waveform.
         val audioScale = 0.6f + 1.6f * liveLevel
         val chromaScale = 1f + liveLevel + shake * 1.5f
-        // Tilt overrides the per-slice smear direction once it is clearly felt.
         val tiltSmearDir = if (abs(tiltX) > TILT_DEADZONE) sign(tiltX) else 0f
 
         for (i in 0 until sliceCount) {
@@ -653,7 +752,6 @@ class ChaosCanvasView @JvmOverloads constructor(
             val srcBottom = max(srcTop + 1, (s.bottom * sy).toInt()).coerceAtMost(bh)
 
             if (stretch > 1.01f) {
-                // Touch tear: the band is stretched horizontally around the displaced centre.
                 val srcW = bw / stretch
                 val srcX = ((bw - srcW) * 0.5f - dx * sx).coerceIn(0f, max(0f, bw - srcW))
                 val left = srcX.toInt()
@@ -671,7 +769,6 @@ class ChaosCanvasView @JvmOverloads constructor(
             }
 
             if (s.smear) {
-                // Pixel-sort style streak: a thin source column dragged out to one edge.
                 val left = s.smearSrcX.toInt()
                 srcRect.set(left, srcTop, max(left + 1, (s.smearSrcX + s.smearSrcW).toInt()), srcBottom)
                 val anchor = (s.smearSrcX / sx + dx).coerceIn(0f, w)
@@ -692,7 +789,6 @@ class ChaosCanvasView @JvmOverloads constructor(
             }
         }
 
-        // 5) RGB flash bars and dead-pixel blocks.
         val bars = (intensity * 5f).toInt()
         for (b in 0 until bars) {
             if (rng.nextFloat() >= 0.35f) continue
@@ -723,7 +819,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         var runDir = 1f
         while (y < h && n < MAX_SLICES) {
             val s = slices[n]
-            val bandH = (6 + rng.nextInt(23)) * unit // 6–28 px bands (scaled on dense screens)
+            val bandH = (6 + rng.nextInt(23)) * unit
             s.top = y
             s.bottom = min(h, y + bandH)
             if (runLeft <= 0) {
@@ -731,7 +827,6 @@ class ChaosCanvasView @JvmOverloads constructor(
                 val displaced = rng.nextFloat() < 0.15f + 0.65f * intensity
                 runDx = if (displaced) {
                     val far = if (rng.nextFloat() < 0.15f) 2.2f else 1f
-                    // Tilt biases which way the bands slide.
                     (rng.nextFloat() * 2f - 1f + tiltX * 0.8f) * w * (0.03f + 0.27f * intensity) * far
                 } else {
                     0f
@@ -764,7 +859,6 @@ class ChaosCanvasView @JvmOverloads constructor(
         }
     }
 
-    /** Real pixel sorting: sort each selected row segment by luminance, in place. */
     private fun pixelSort(bmp: Bitmap) {
         val bh = bmp.height
         for (i in 0 until sortCount) {
@@ -790,10 +884,10 @@ class ChaosCanvasView @JvmOverloads constructor(
         }
     }
 
-    /** Scanline density driven directly by the live audio level (phases 2–3). */
     private fun drawLiveScanlines(c: Canvas, t: Long, phase: Int, w: Float, h: Float) {
-        if (phase < Timeline.PHASE_CHAOS) return
+        if (phase < Timeline.PHASE_BREAK1) return
         if (phase == Timeline.PHASE_RECOVERY && t - Timeline.RECOVERY_START < Timeline.RECOVERY_BLACK_MS) return
+        if (phase == Timeline.PHASE_CALM1 || phase == Timeline.PHASE_CALM2) return
         val count = (liveLevel * MAX_LIVE_SCANLINES).toInt()
         for (i in 0 until count) {
             val y = rng.nextFloat() * h
@@ -808,17 +902,17 @@ class ChaosCanvasView @JvmOverloads constructor(
     // ---------------------------------------------------------------- benchmark scene
 
     private fun drawBenchmark(c: Canvas, t: Long, phase: Int, w: Float, h: Float, now: Long) {
-        val chaos = if (phase >= Timeline.PHASE_CHAOS) {
-            Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
-        } else {
-            0f
-        }
+        val chaosPhase = phase >= Timeline.PHASE_BREAK1 && phase != Timeline.PHASE_CALM1 && phase != Timeline.PHASE_CALM2
+        val chaos = if (chaosPhase) chaosIntensity(t) else 0f
         val pad = 20f * dp
         c.drawColor(BG)
 
+        drawStatusBar(c, t, phase, w)
+        val top0 = STATUS_BAR_DP * dp
+
         // ---- header
-        var y = 52f * dp
-        val throttled = phase >= Timeline.PHASE_CHAOS
+        var y = top0 + 34f * dp
+        val throttled = chaosPhase
         labelPaint.color = if (throttled && blink(t, 260L)) RED else CYAN
         c.drawText(
             if (throttled) "THERMAL THROTTLING ACTIVE" else "DISPLAY Hz & THERMAL CALIBRATION",
@@ -830,7 +924,7 @@ class ChaosCanvasView @JvmOverloads constructor(
 
         // ---- Hz readout
         y += 76f * dp
-        val glitchHz = phase >= Timeline.PHASE_CHAOS && hash01(t / 110L) < 0.25f + 0.6f * chaos
+        val glitchHz = chaosPhase && hash01(t / 110L) < 0.25f + 0.6f * chaos
         val hz = if (glitchHz) 3f + hash01(t / 110L + 9L) * 237f else measuredHz
         val hzText = String.format(Locale.US, "%.1f", hz)
         bigPaint.color = if (glitchHz) RED else TEXT
@@ -845,7 +939,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         monoPaint.textAlign = Paint.Align.LEFT
 
         // ---- refresh sweep / motion grid
-        val gTop = h * 0.27f
+        val gTop = h * 0.30f
         val gBottom = h * 0.58f
         rectF.set(pad, gTop, w - pad, gBottom)
         fillPaint.color = PANEL
@@ -868,7 +962,6 @@ class ChaosCanvasView @JvmOverloads constructor(
             gy += cell
         }
 
-        // motion-clarity lanes (960 / 480 / 240 dp/s)
         val laneH = rectF.height() / 4f
         val sq = 18f * dp
         val travel = rectF.width() + sq
@@ -889,7 +982,6 @@ class ChaosCanvasView @JvmOverloads constructor(
             c.drawText("${960 shr lane} dp/s", rectF.left + 8f * dp, cy - sq / 2f - 6f * dp, monoPaint)
         }
 
-        // refresh sweep bar with trail
         val sweepX = rectF.left + ((t % SWEEP_PERIOD_MS) / SWEEP_PERIOD_MS.toFloat()) * rectF.width()
         for (k in 0..5) {
             fillPaint.color = CYAN
@@ -899,7 +991,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         fillPaint.color = Color.WHITE
         c.drawRect(sweepX - 1.5f * dp, rectF.top, sweepX + 1.5f * dp, rectF.bottom, fillPaint)
 
-        if (phase >= Timeline.PHASE_CHAOS && blink(t, 180L)) {
+        if (chaosPhase && blink(t, 180L)) {
             warnPaint.textAlign = Paint.Align.CENTER
             c.drawText("VSYNC LOST", rectF.centerX(), rectF.centerY(), warnPaint)
             warnPaint.textAlign = Paint.Align.LEFT
@@ -934,7 +1026,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         val gb = tBottom - 30f * dp
         if (gb > gt) {
             val minT = baseTempC - 2f
-            val maxT = baseTempC + 38f
+            val maxT = baseTempC + 42f
             path.reset()
             for (i in 0 until GRAPH_POINTS) {
                 val ts = t - GRAPH_WINDOW_MS + i * GRAPH_WINDOW_MS / (GRAPH_POINTS - 1)
@@ -948,7 +1040,7 @@ class ChaosCanvasView @JvmOverloads constructor(
             c.drawPath(path, strokePaint)
         }
 
-        val headroom = (1f - (temp - baseTempC) / 36f).coerceIn(0f, 1f)
+        val headroom = (1f - (temp - baseTempC) / 40f).coerceIn(0f, 1f)
         val barTop = tBottom - 18f * dp
         rectF.set(gl, barTop, gr, barTop + 6f * dp)
         fillPaint.color = GRID
@@ -960,22 +1052,26 @@ class ChaosCanvasView @JvmOverloads constructor(
         // ---- progress footer
         val pTop = h * 0.86f
         val status = when (phase) {
-            Timeline.PHASE_SETUP -> "Pass 1/4 · Refresh sweep"
-            Timeline.PHASE_CREEP -> "Pass 2/4 · Sustained thermal load"
-            else -> if (blink(t, 400L)) "Pass 3/4 · ERR_THERMAL_TRIP 0x7F" else "Pass 3/4 · Frame pacing unstable"
+            Timeline.PHASE_CLEAN -> "Pass 1/6 · Refresh sweep"
+            Timeline.PHASE_CREEP -> "Pass 2/6 · Sustained thermal load"
+            Timeline.PHASE_CALM1 -> "Pass 4/6 · Re-syncing panel timing"
+            Timeline.PHASE_CALM2 -> "Pass 6/6 · Attempting recovery"
+            else -> if (blink(t, 400L)) "ERR_THERMAL_TRIP 0x7F · panel fault" else "Frame pacing unstable"
         }
-        bodyPaint.color = if (phase >= Timeline.PHASE_CHAOS) RED else TEXT
+        bodyPaint.color = if (chaosPhase) RED else TEXT
         c.drawText(status, pad, pTop, bodyPaint)
-        val progress = if (phase < Timeline.PHASE_CHAOS) {
-            (t / Timeline.RECOVERY_START.toFloat()).coerceIn(0f, 1f)
-        } else {
-            (0.55f + hash01(t / 300L) * 0.4f).coerceIn(0f, 0.99f)
+        val progress = when (phase) {
+            Timeline.PHASE_CLEAN, Timeline.PHASE_CREEP ->
+                (t / Timeline.BREAK1_START.toFloat()).coerceIn(0f, 0.4f)
+            Timeline.PHASE_CALM1 -> 0.6f
+            Timeline.PHASE_CALM2 -> 0.9f
+            else -> (0.45f + hash01(t / 300L) * 0.45f).coerceIn(0f, 0.99f)
         }
         rectF.set(pad, pTop + 12f * dp, w - pad, pTop + 18f * dp)
         fillPaint.color = GRID
         c.drawRoundRect(rectF, 3f * dp, 3f * dp, fillPaint)
         rectF.right = pad + (w - 2f * pad) * progress
-        fillPaint.color = if (phase >= Timeline.PHASE_CHAOS) RED else CYAN
+        fillPaint.color = if (chaosPhase) RED else CYAN
         c.drawRoundRect(rectF, 3f * dp, 3f * dp, fillPaint)
         monoPaint.color = MUTED
         c.drawText(
@@ -983,7 +1079,7 @@ class ChaosCanvasView @JvmOverloads constructor(
             pad, pTop + 38f * dp, monoPaint
         )
 
-        // ---- touch-response ripples (anywhere on screen)
+        // ---- real touch-response ripples
         for (i in 0 until MAX_RIPPLES) {
             val born = rippleBorn[i]
             if (born == 0L) continue
@@ -1006,19 +1102,408 @@ class ChaosCanvasView @JvmOverloads constructor(
                 c.drawText(String.format(Locale.US, "%.1f ms", latency), rx + 14f * dp, ry - 14f * dp, monoPaint)
             }
         }
+
+        // ---- breakdown overlay (baked into the picture so slicing smears it)
+        if (chaosPhase) drawBreakdown(c, chaos, w, h)
     }
 
     private fun simTemp(t: Long): Float {
         val base = baseTempC
-        return when {
-            t < Timeline.CREEP_START -> base + 0.3f * sin(t / 700f)
-            t < Timeline.CHAOS_START -> {
-                val p = smooth(Timeline.fraction(t, Timeline.CREEP_START, Timeline.CHAOS_START))
-                base + 9f * p + 0.2f * sin(t / 500f)
+        return when (Timeline.phaseAt(t)) {
+            Timeline.PHASE_CLEAN -> base + 0.3f * sin(t / 700f)
+            Timeline.PHASE_CREEP -> {
+                val p = smooth(Timeline.fraction(t, Timeline.CREEP_START, Timeline.BREAK1_START))
+                base + 11f * p + 0.2f * sin(t / 500f)
             }
+            Timeline.PHASE_CALM1 -> base + 9f + 0.4f * sin(t / 400f) // "settled"
+            Timeline.PHASE_CALM2 -> base + 7f
             else -> {
-                val p = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
-                base + 9f + 24f * smooth(p) + (hash01(t / 120L) - 0.5f) * 6f * p
+                val p = chaosIntensity(t)
+                base + 11f + 30f * p + (hash01(t / 120L) - 0.5f) * 7f * p
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- status bar
+
+    private fun drawStatusBar(c: Canvas, t: Long, phase: Int, w: Float) {
+        val barH = STATUS_BAR_DP * dp
+        fillPaint.color = if (phase == Timeline.PHASE_CLEAN || phase == Timeline.PHASE_CREEP) STATUS_BG else 0xFF140A0E.toInt()
+        c.drawRect(0f, 0f, w, barH, fillPaint)
+
+        val corrupt = phase >= Timeline.PHASE_BREAK1 && phase != Timeline.PHASE_CALM1 && phase != Timeline.PHASE_CALM2
+        val cy = barH * 0.5f + statusPaint.textSize * 0.36f
+        val padX = 14f * dp
+
+        // Clock (left).
+        val clockStr = clockString(corrupt, t)
+        statusPaint.textAlign = Paint.Align.LEFT
+        statusPaint.color = STATUS_TEXT
+        if (corrupt && hash01(t / 90L) < 0.4f) {
+            statusPaint.color = 0xFFFF5566.toInt()
+            c.drawText(clockStr, padX + (hash01(t / 90L) - 0.5f) * 6f * dp, cy, statusPaint)
+            statusPaint.color = 0xFF33E0FF.toInt()
+            c.drawText(clockStr, padX - (hash01(t / 90L) - 0.5f) * 6f * dp, cy, statusPaint)
+        } else {
+            c.drawText(clockStr, padX, cy, statusPaint)
+        }
+
+        // Right cluster: signal, wifi, battery %.
+        var rx = w - padX
+        statusPaint.textAlign = Paint.Align.RIGHT
+        statusPaint.color = STATUS_TEXT
+        val battStr = if (corrupt) {
+            when (((t / 300L) % 4L).toInt()) {
+                0 -> "-1%"
+                1 -> "666%"
+                2 -> "??%"
+                else -> "${(batteryPercent + (hash01(t / 120L) * 40 - 20).toInt()).coerceIn(0, 99)}%"
+            }
+        } else {
+            "${batteryPercent}%${if (charging) "⚡" else ""}"
+        }
+        c.drawText(battStr, rx, cy, statusPaint)
+        rx -= statusPaint.measureText(battStr) + 10f * dp
+
+        // Battery body.
+        val bw = 22f * dp
+        val bh = 11f * dp
+        val bx = rx - bw
+        val by = barH * 0.5f - bh * 0.5f
+        strokePaint.style = Paint.Style.STROKE
+        strokePaint.strokeWidth = 1.4f * dp
+        strokePaint.color = if (corrupt && blink(t, 140L)) RED else STATUS_TEXT
+        rectF.set(bx, by, bx + bw, by + bh)
+        c.drawRoundRect(rectF, 2f * dp, 2f * dp, strokePaint)
+        fillPaint.color = strokePaint.color
+        c.drawRect(bx + bw, by + bh * 0.3f, bx + bw + 2f * dp, by + bh * 0.7f, fillPaint)
+        val fillFrac = if (corrupt) hash01(t / 200L) else batteryPercent / 100f
+        c.drawRect(bx + 1.5f * dp, by + 1.5f * dp, bx + 1.5f * dp + (bw - 3f * dp) * fillFrac, by + bh - 1.5f * dp, fillPaint)
+        strokePaint.style = Paint.Style.STROKE
+        rx = bx - 10f * dp
+
+        // Wi-Fi arcs.
+        val wifiCx = rx - 6f * dp
+        strokePaint.color = if (corrupt && hash01(t / 160L) < 0.3f) RED else STATUS_TEXT
+        strokePaint.strokeWidth = 1.6f * dp
+        for (k in 1..3) {
+            val r = k * 3.2f * dp
+            rectF.set(wifiCx - r, barH * 0.5f - r, wifiCx + r, barH * 0.5f + r)
+            c.drawArc(rectF, 225f, 90f, false, strokePaint)
+        }
+        fillPaint.color = strokePaint.color
+        c.drawCircle(wifiCx, barH * 0.5f + 1f * dp, 1.4f * dp, fillPaint)
+        rx = wifiCx - 12f * dp
+
+        // Signal bars.
+        val bars = if (corrupt) (hash01(t / 220L) * 5).toInt() else 4
+        for (k in 0 until 4) {
+            val barW = 3f * dp
+            val x = rx - (3 - k) * (barW + 2f * dp)
+            val bHt = (4f + k * 2.4f) * dp
+            fillPaint.color = if (k < bars) STATUS_TEXT else 0xFF444A52.toInt()
+            if (corrupt && k >= bars) fillPaint.color = 0xFF442222.toInt()
+            c.drawRect(x, barH * 0.5f + 5f * dp - bHt, x + barW, barH * 0.5f + 5f * dp, fillPaint)
+        }
+        statusPaint.textAlign = Paint.Align.LEFT
+    }
+
+    private fun clockString(corrupt: Boolean, t: Long): String {
+        if (corrupt && hash01(t / 250L) < 0.35f) {
+            return String.format(Locale.US, "%02d:%02d", rng.nextInt(60), rng.nextInt(60))
+        }
+        val cal = java.util.Calendar.getInstance()
+        return String.format(Locale.US, "%d:%02d", cal.get(java.util.Calendar.HOUR).let { if (it == 0) 12 else it }, cal.get(java.util.Calendar.MINUTE))
+    }
+
+    // ---------------------------------------------------------------- breakdown overlay
+
+    private fun ensureBreakdownGeometry(w: Int, h: Int) {
+        if (w <= 0 || h <= 0 || (w == breakdownW && h == breakdownH)) return
+        breakdownW = w
+        breakdownH = h
+        val gen = Random(0x5EED1)
+        // Cracked LCD: fractures from a random impact point.
+        crackPath.reset()
+        val ix = gen.nextFloat() * w * 0.6f + w * 0.2f
+        val iy = gen.nextFloat() * h * 0.5f + h * 0.25f
+        val spokes = 7 + gen.nextInt(4)
+        for (s in 0 until spokes) {
+            var ang = (s / spokes.toFloat()) * 6.2832f + gen.nextFloat() * 0.5f
+            var x = ix
+            var y = iy
+            crackPath.moveTo(x, y)
+            val segs = 3 + gen.nextInt(4)
+            var len = (0.10f + gen.nextFloat() * 0.18f) * h
+            for (seg in 0 until segs) {
+                ang += (gen.nextFloat() - 0.5f) * 0.9f
+                x += cos(ang) * len
+                y += sin(ang) * len
+                crackPath.lineTo(x, y)
+                len *= 0.7f
+                if (gen.nextFloat() < 0.4f) {
+                    // branch
+                    val bx = x + cos(ang + 1f) * len
+                    val by = y + sin(ang + 1f) * len
+                    crackPath.moveTo(x, y)
+                    crackPath.lineTo(bx, by)
+                    crackPath.moveTo(x, y)
+                }
+            }
+        }
+        // Stuck / dead blocks.
+        blockCount = 10 + gen.nextInt(MAX_BLOCKS - 10)
+        for (i in 0 until blockCount) {
+            blockW[i] = (6f + gen.nextFloat() * 26f) * dp
+            blockH[i] = (6f + gen.nextFloat() * 20f) * dp
+            blockX[i] = gen.nextFloat() * (w - blockW[i])
+            blockY[i] = gen.nextFloat() * (h - blockH[i])
+            blockColor[i] = BLOCK_COLORS[gen.nextInt(BLOCK_COLORS.size)]
+        }
+    }
+
+    private fun drawBreakdown(c: Canvas, intensity: Float, w: Float, h: Float) {
+        // Stuck pixel blocks reveal progressively.
+        val show = (blockCount * intensity).toInt()
+        for (i in 0 until show) {
+            fillPaint.color = blockColor[i]
+            c.drawRect(blockX[i], blockY[i], blockX[i] + blockW[i], blockY[i] + blockH[i], fillPaint)
+            // vertical streak below a stuck block
+            if (i % 3 == 0) {
+                fillPaint.alpha = (120 * intensity).toInt()
+                c.drawRect(blockX[i], blockY[i] + blockH[i], blockX[i] + blockW[i], h, fillPaint)
+                fillPaint.alpha = 255
+            }
+        }
+        // Cracked LCD fracture lines.
+        if (intensity > 0.25f) {
+            strokePaint.style = Paint.Style.STROKE
+            strokePaint.color = 0xCC000000.toInt()
+            strokePaint.strokeWidth = 2.4f * dp
+            c.drawPath(crackPath, strokePaint)
+            strokePaint.color = (0x66FFFFFF).toInt()
+            strokePaint.strokeWidth = 1f * dp
+            c.drawPath(crackPath, strokePaint)
+        }
+    }
+
+    // ---------------------------------------------------------------- phantom touches
+
+    private fun drawGhostTouches(c: Canvas, now: Long, w: Float, h: Float) {
+        for (i in 0 until MAX_GHOSTS) {
+            val born = ghostBorn[i]
+            if (born == 0L) continue
+            val age = now - born
+            if (age > GHOST_MS) {
+                ghostBorn[i] = 0L
+                continue
+            }
+            val k = 1f - age / GHOST_MS.toFloat()
+            val gx = ghostX[i]
+            val gy = ghostY[i]
+            strokePaint.style = Paint.Style.STROKE
+            strokePaint.color = 0xFF66FFD0.toInt()
+            strokePaint.alpha = (200 * k).toInt()
+            strokePaint.strokeWidth = 2f * dp
+            c.drawCircle(gx, gy, 8f * dp + age * 0.08f * dp, strokePaint)
+            strokePaint.strokeWidth = 1f * dp
+            strokePaint.alpha = (120 * k).toInt()
+            c.drawLine(gx - 16f * dp, gy, gx + 16f * dp, gy, strokePaint)
+            c.drawLine(gx, gy - 16f * dp, gx, gy + 16f * dp, strokePaint)
+            ghostPaint.alpha = (220 * k).toInt()
+            c.drawText("TOUCH_GHOST", gx + 12f * dp, gy - 10f * dp, ghostPaint)
+            c.drawText(String.format(Locale.US, "x%.0f y%.0f", gx, gy), gx + 12f * dp, gy + 2f * dp, ghostPaint)
+        }
+    }
+
+    private fun spawnGhost(x: Float, y: Float, now: Long) {
+        ghostX[ghostCursor] = x
+        ghostY[ghostCursor] = y
+        ghostBorn[ghostCursor] = now
+        ghostCursor = (ghostCursor + 1) % MAX_GHOSTS
+    }
+
+    // ---------------------------------------------------------------- stacking pop-ups
+
+    private fun spawnPopup(now: Long) {
+        var slot = -1
+        for (i in 0 until MAX_POPUPS) {
+            if (!popupActive[i]) {
+                slot = i
+                break
+            }
+        }
+        if (slot == -1) {
+            slot = popupCursor
+            popupCursor = (popupCursor + 1) % MAX_POPUPS
+        }
+        popupActive[slot] = true
+        popupBorn[slot] = now
+        popupX[slot] = hash01(now * 31L + slot) // 0..1 fraction, resolved at draw
+        popupY[slot] = hash01(now * 17L + slot * 7L)
+        popupAngle[slot] = (hash01(now * 13L + slot) - 0.5f) * 10f // crooked, degrees
+        popupText[slot] = rng.nextInt(POPUP_TITLES.size)
+    }
+
+    private fun clearPopups() {
+        for (i in 0 until MAX_POPUPS) popupActive[i] = false
+    }
+
+    private fun drawPopups(c: Canvas, now: Long, w: Float, h: Float) {
+        val cardW = min(w * 0.82f, 360f * dp)
+        val cardH = 92f * dp
+        val spanX = w - cardW
+        val spanY = h * 0.62f
+        val top0 = h * 0.16f
+        for (i in 0 until MAX_POPUPS) {
+            if (!popupActive[i]) continue
+            val age = now - popupBorn[i]
+            val appear = (age / 160f).coerceIn(0f, 1f)
+            val left = popupX[i] * spanX
+            val top = top0 + popupY[i] * spanY
+            c.save()
+            c.rotate(popupAngle[i], left + cardW / 2f, top + cardH / 2f)
+            c.translate(0f, (1f - appear) * 10f * dp)
+
+            // shadow + card
+            fillPaint.color = 0x66000000
+            rectF.set(left + 2f * dp, top + 3f * dp, left + cardW + 2f * dp, top + cardH + 3f * dp)
+            c.drawRoundRect(rectF, 14f * dp, 14f * dp, fillPaint)
+            fillPaint.color = DIALOG_BG
+            rectF.set(left, top, left + cardW, top + cardH)
+            c.drawRoundRect(rectF, 14f * dp, 14f * dp, fillPaint)
+            fillPaint.color = 0xFF3A2024.toInt()
+            c.drawRect(left, top, left + 4f * dp, top + cardH, fillPaint)
+
+            // warning triangle
+            val tx = left + 26f * dp
+            val ty = top + 30f * dp
+            path.reset()
+            path.moveTo(tx, ty - 11f * dp)
+            path.lineTo(tx - 11f * dp, ty + 9f * dp)
+            path.lineTo(tx + 11f * dp, ty + 9f * dp)
+            path.close()
+            fillPaint.color = AMBER
+            c.drawPath(path, fillPaint)
+            bangPaint.textSize = 13f * dp
+            bangPaint.color = Color.BLACK
+            c.drawText("!", tx, ty + 6f * dp, bangPaint)
+
+            popupTitlePaint.color = DIALOG_TEXT
+            c.drawText(POPUP_TITLES[popupText[i]], left + 46f * dp, top + 26f * dp, popupTitlePaint)
+            c.drawText(POPUP_BODIES[popupText[i]], left + 46f * dp, top + 46f * dp, popupBodyPaint)
+
+            // fake buttons (non-functional: the run continues regardless)
+            strokePaint.style = Paint.Style.STROKE
+            strokePaint.color = 0x33FFFFFF
+            strokePaint.strokeWidth = 1f * dp
+            c.drawLine(left, top + cardH - 28f * dp, left + cardW, top + cardH - 28f * dp, strokePaint)
+            c.drawText("CLOSE", left + cardW * 0.3f, top + cardH - 9f * dp, popupBtnPaint)
+            c.drawText("REPORT", left + cardW * 0.72f, top + cardH - 9f * dp, popupBtnPaint)
+            c.restore()
+        }
+    }
+
+    // ---------------------------------------------------------------- false-calm banners
+
+    private fun drawCalmBanner(c: Canvas, t: Long, phase: Int, w: Float, h: Float) {
+        when (phase) {
+            Timeline.PHASE_CALM1 -> {
+                val a = Timeline.fraction(t, Timeline.CALM1_START, Timeline.CALM1_START + 400L)
+                fillPaint.color = 0xAA0A140E.toInt()
+                fillPaint.alpha = (150 * a).toInt()
+                c.drawRect(0f, h * 0.42f, w, h * 0.58f, fillPaint)
+                bannerPaint.color = MINT
+                bannerPaint.alpha = (255 * a).toInt()
+                c.drawText("DIAGNOSTIC_OK", w / 2f, h * 0.5f, bannerPaint)
+                bannerSubPaint.alpha = (255 * a).toInt()
+                c.drawText("panel re-synced · thermal nominal · resuming", w / 2f, h * 0.5f + 22f * dp, bannerSubPaint)
+            }
+            Timeline.PHASE_CALM2 -> {
+                bannerPaint.color = CYAN
+                bannerPaint.alpha = 200
+                c.drawText("RESET OK", w / 2f, h * 0.5f, bannerPaint)
+                bannerSubPaint.alpha = 200
+                c.drawText("reinitialising display driver...", w / 2f, h * 0.5f + 22f * dp, bannerSubPaint)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- thermal-kill collapse
+
+    /**
+     * PHASE_SHUTDOWN: a red "CRITICAL THERMAL SHUTDOWN" warning with a 3-2-1 countdown, then the
+     * whole picture collapses like a dying CRT — vertical squash to a bright line, then that line
+     * shrinks to a dot, then black — handing off to the recovery bootloop. Never leaves the window.
+     */
+    private fun drawShutdownFrame(canvas: Canvas, t: Long, now: Long, w: Float, h: Float) {
+        val local = t - Timeline.SHUTDOWN_START
+        val dur = Timeline.RECOVERY_START - Timeline.SHUTDOWN_START
+        val collapseStart = dur - COLLAPSE_MS
+
+        // Record the (chaotic) benchmark so the collapse has real content to crush.
+        val rec = picture.beginRecording(width, height)
+        drawBenchmark(rec, Timeline.SHUTDOWN_START - 1, Timeline.PHASE_CHAOS, w, h, now)
+        picture.endRecording()
+
+        if (local < collapseStart) {
+            // Warning phase: chaotic picture under a pulsing red overlay + countdown.
+            composeSliced(canvas, now, 1f, false, w, h)
+            val pulse = 0.5f + 0.5f * sin(local / 70f)
+            fillPaint.color = Color.RED
+            fillPaint.alpha = (90 + 90 * pulse).toInt()
+            canvas.drawRect(0f, 0f, w, h, fillPaint)
+            // vignette
+            fillPaint.color = Color.BLACK
+            fillPaint.alpha = 120
+            canvas.drawRect(0f, 0f, w, h * 0.12f, fillPaint)
+            canvas.drawRect(0f, h * 0.88f, w, h, fillPaint)
+
+            val cy = h * 0.42f
+            shutdownPaint.textSize = 24f * dp
+            canvas.drawText("⚠ CRITICAL THERMAL SHUTDOWN", w / 2f, cy, shutdownPaint)
+            shutdownPaint.textSize = 14f * dp
+            canvas.drawText("junction temp exceeded safe limit", w / 2f, cy + 26f * dp, shutdownPaint)
+            val remain = 3 - (local * 3 / collapseStart).toInt()
+            countdownPaint.alpha = 255
+            canvas.drawText(remain.coerceAtLeast(1).toString(), w / 2f, h * 0.68f, countdownPaint)
+        } else {
+            canvas.drawColor(Color.BLACK)
+            val k = ((local - collapseStart).toFloat() / COLLAPSE_MS).coerceIn(0f, 1f)
+            if (k < 0.62f) {
+                // Vertical squash to a thin bright band at centre.
+                val kk = k / 0.62f
+                val scaleY = (1f - kk).coerceAtLeast(0.012f)
+                val bandH = h * scaleY
+                canvas.save()
+                canvas.clipRect(0f, h / 2f - bandH / 2f, w, h / 2f + bandH / 2f)
+                canvas.save()
+                canvas.scale(1f, scaleY, w / 2f, h / 2f)
+                canvas.drawPicture(picture)
+                canvas.restore()
+                // brighten toward white as it thins
+                fillPaint.color = Color.WHITE
+                fillPaint.alpha = (kk * 210).toInt()
+                canvas.drawRect(0f, h / 2f - bandH / 2f, w, h / 2f + bandH / 2f, fillPaint)
+                canvas.restore()
+            } else {
+                // Bright horizontal line shrinking to a dot.
+                val kk = (k - 0.62f) / 0.38f
+                val lineW = w * (1f - kk)
+                val cxp = w / 2f
+                val cyp = h / 2f
+                val half = max(1f * dp, 3f * dp * (1f - kk))
+                fillPaint.color = Color.WHITE
+                fillPaint.alpha = 255
+                canvas.drawRect(cxp - lineW / 2f, cyp - half, cxp + lineW / 2f, cyp + half, fillPaint)
+                // glow
+                fillPaint.alpha = 90
+                canvas.drawRect(cxp - lineW / 2f, cyp - half * 3f, cxp + lineW / 2f, cyp + half * 3f, fillPaint)
+                if (kk > 0.9f) {
+                    val dot = (1f - kk) / 0.1f
+                    fillPaint.alpha = (255 * dot).toInt()
+                    canvas.drawCircle(cxp, cyp, 3f * dp * dot, fillPaint)
+                }
             }
         }
     }
@@ -1026,7 +1511,7 @@ class ChaosCanvasView @JvmOverloads constructor(
     // ---------------------------------------------------------------- fake system dialog
 
     private fun drawSystemDialog(c: Canvas, t: Long, w: Float, h: Float) {
-        dialogVisible = t >= Timeline.DIALOG_AT && t < Timeline.RECOVERY_START && !dialogDismissed
+        dialogVisible = t >= Timeline.DIALOG_AT && t < Timeline.DIALOG_AT + DIALOG_WINDOW_MS && !dialogDismissed
         if (!dialogVisible) return
         val appear = ((t - Timeline.DIALOG_AT) / 180f).coerceIn(0f, 1f)
 
@@ -1052,18 +1537,17 @@ class ChaosCanvasView @JvmOverloads constructor(
         waitRect.set(left, top + 126f * dp, left + cardW, top + 182f * dp)
 
         val iconX = left + 38f * dp
+        strokePaint.style = Paint.Style.STROKE
         strokePaint.color = DIALOG_TEXT
         strokePaint.alpha = (255 * appear).toInt()
         strokePaint.strokeWidth = 2f * dp
 
-        // "Close app" (circle with X)
         var cy = closeRect.centerY()
         c.drawCircle(iconX, cy, 10f * dp, strokePaint)
         c.drawLine(iconX - 4f * dp, cy - 4f * dp, iconX + 4f * dp, cy + 4f * dp, strokePaint)
         c.drawLine(iconX + 4f * dp, cy - 4f * dp, iconX - 4f * dp, cy + 4f * dp, strokePaint)
         c.drawText("Close app", left + 72f * dp, cy + 6f * dp, dialogItemPaint)
 
-        // "Wait" (clock)
         cy = waitRect.centerY()
         c.drawCircle(iconX, cy, 10f * dp, strokePaint)
         c.drawLine(iconX, cy, iconX, cy - 6f * dp, strokePaint)
@@ -1084,7 +1568,7 @@ class ChaosCanvasView @JvmOverloads constructor(
                 c.drawColor(0xFFDADADA.toInt())
                 return
             }
-            if (g < Timeline.GLITCH_FLASH_MS + 120L) return
+            if (g < Timeline.GLITCH_FLASH_MS + Timeline.GLITCH_BLACK_MS) return
             c.drawText(manufacturerLabel, w / 2f, h / 2f, logoPaint)
             return
         }
@@ -1095,7 +1579,6 @@ class ChaosCanvasView @JvmOverloads constructor(
         drawRobot(c, cx, cy, u, t)
         c.drawText("No command.", cx, cy + 52f * u, recoveryTextPaint)
 
-        // Scrolling diagnostic lines (restart quickly after the glitch loop "reboot").
         val shown = if (t >= Timeline.GLITCH_LOOP_END) {
             ((t - Timeline.GLITCH_LOOP_END) / 110L).toInt() + 1
         } else {
@@ -1112,7 +1595,7 @@ class ChaosCanvasView @JvmOverloads constructor(
             y += lineH
         }
 
-        val fadeStart = Timeline.REVEAL_AT - Timeline.FADE_OUT_MS
+        val fadeStart = Timeline.CALM2_START - Timeline.FADE_OUT_MS
         if (t > fadeStart) {
             fillPaint.color = Color.BLACK
             fillPaint.alpha = (((t - fadeStart) / Timeline.FADE_OUT_MS.toFloat()) * 255f).toInt().coerceIn(0, 255)
@@ -1120,41 +1603,41 @@ class ChaosCanvasView @JvmOverloads constructor(
         }
     }
 
-    /** Stylised robot lying on its back with an open chest hatch and a warning badge. */
     private fun drawRobot(c: Canvas, cx: Float, cy: Float, u: Float, t: Long) {
         c.save()
         c.translate(cx, cy)
 
         fillPaint.color = ROBOT_GREEN
         rectF.set(-40f * u, -12f * u, 40f * u, 22f * u)
-        c.drawRoundRect(rectF, 8f * u, 8f * u, fillPaint) // body
+        c.drawRoundRect(rectF, 8f * u, 8f * u, fillPaint)
         rectF.set(-60f * u, -11f * u, -28f * u, 21f * u)
-        c.drawArc(rectF, 90f, 180f, true, fillPaint) // head (dome facing left)
+        c.drawArc(rectF, 90f, 180f, true, fillPaint)
         rectF.set(42f * u, -8f * u, 54f * u, 1f * u)
-        c.drawRoundRect(rectF, 4f * u, 4f * u, fillPaint) // legs
+        c.drawRoundRect(rectF, 4f * u, 4f * u, fillPaint)
         rectF.set(42f * u, 9f * u, 54f * u, 18f * u)
         c.drawRoundRect(rectF, 4f * u, 4f * u, fillPaint)
         rectF.set(-34f * u, -22f * u, -22f * u, -14f * u)
-        c.drawRoundRect(rectF, 4f * u, 4f * u, fillPaint) // arms
+        c.drawRoundRect(rectF, 4f * u, 4f * u, fillPaint)
         rectF.set(-34f * u, 24f * u, -22f * u, 32f * u)
         c.drawRoundRect(rectF, 4f * u, 4f * u, fillPaint)
 
+        strokePaint.style = Paint.Style.STROKE
         strokePaint.color = ROBOT_GREEN
         strokePaint.strokeWidth = 2.2f * u
-        c.drawLine(-57f * u, -4f * u, -66f * u, -10f * u, strokePaint) // antennae
+        c.drawLine(-57f * u, -4f * u, -66f * u, -10f * u, strokePaint)
         c.drawLine(-57f * u, 14f * u, -66f * u, 20f * u, strokePaint)
 
         fillPaint.color = Color.BLACK
-        c.drawCircle(-50f * u, -1f * u, 2.2f * u, fillPaint) // eyes
+        c.drawCircle(-50f * u, -1f * u, 2.2f * u, fillPaint)
         c.drawCircle(-50f * u, 11f * u, 2.2f * u, fillPaint)
 
         fillPaint.color = 0xFF1B2410.toInt()
-        c.drawRect(-14f * u, -12f * u, 14f * u, -5f * u, fillPaint) // open hatch
+        c.drawRect(-14f * u, -12f * u, 14f * u, -5f * u, fillPaint)
 
         c.save()
         c.rotate(-40f, -14f * u, -12f * u)
         fillPaint.color = ROBOT_GREEN_LIGHT
-        c.drawRect(-14f * u, -15f * u, 14f * u, -12f * u, fillPaint) // hatch lid
+        c.drawRect(-14f * u, -15f * u, 14f * u, -12f * u, fillPaint)
         c.restore()
 
         val bob = sin(t / 320f) * 1.5f * u
@@ -1165,6 +1648,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         path.close()
         fillPaint.color = WARNING_RED
         c.drawPath(path, fillPaint)
+        bangPaint.color = Color.WHITE
         bangPaint.textSize = 18f * u
         c.drawText("!", 0f, -37f * u + bob, bangPaint)
 
@@ -1199,7 +1683,6 @@ class ChaosCanvasView @JvmOverloads constructor(
                 val i = event.actionIndex
                 val x = event.getX(i)
                 val y = event.getY(i)
-                // The hidden escape is checked first and always works, in every phase.
                 if (x <= escapeZonePx && y <= escapeZonePx) {
                     registerEscapeTap(now)
                     return true
@@ -1296,12 +1779,11 @@ class ChaosCanvasView @JvmOverloads constructor(
         lastTouchY = y
         lastMoveEventTime = eventTime
         val dist = hypot(mdx, mdy)
-        val speedNorm = ((dist / dtMs) / (2.5f * dp)).coerceIn(0f, 1f) // 2.5 dp/ms ≈ a fast flick
+        val speedNorm = ((dist / dtMs) / (2.5f * dp)).coerceIn(0f, 1f)
         val t = clock()
         val phase = Timeline.phaseAt(t)
 
-        // Friction ticks every ~36 px of travel (phases 1–3); the engine adds a 70 ms cooldown.
-        if (phase in Timeline.PHASE_CREEP..Timeline.PHASE_RECOVERY) {
+        if (phase in Timeline.PHASE_CREEP..Timeline.PHASE_SURGE) {
             dragTravel += dist
             if (dragTravel >= frictionStepPx) {
                 dragTravel %= frictionStepPx
@@ -1309,24 +1791,24 @@ class ChaosCanvasView @JvmOverloads constructor(
             }
         }
 
-        // Live waveform widens the tears.
         val audioBoost = 1f + 2f * liveLevel
-        when (phase) {
-            Timeline.PHASE_SETUP -> if (now - lastRippleAt > 70L) addRipple(x, y, now)
+        when {
+            phase == Timeline.PHASE_CLEAN -> if (now - lastRippleAt > 70L) addRipple(x, y, now)
 
-            Timeline.PHASE_CREEP -> if (dist > 2f) {
-                val dir = if (mdx == 0f) 1f else sign(mdx)
-                spawnTear(
-                    y = y,
-                    halfHeight = (3f * dp + rng.nextFloat() * 3f * dp) * (1f + liveLevel),
-                    dx = ((mdx * 0.4f + dir * 2f * dp) * audioBoost).coerceIn(-14f * dp, 14f * dp),
-                    stretch = 1f,
-                    life = 1.1f
-                )
-            }
+            phase == Timeline.PHASE_CREEP || phase == Timeline.PHASE_CALM1 || phase == Timeline.PHASE_CALM2 ->
+                if (dist > 2f) {
+                    val dir = if (mdx == 0f) 1f else sign(mdx)
+                    spawnTear(
+                        y = y,
+                        halfHeight = (3f * dp + rng.nextFloat() * 3f * dp) * (1f + liveLevel),
+                        dx = ((mdx * 0.4f + dir * 2f * dp) * audioBoost).coerceIn(-16f * dp, 16f * dp),
+                        stretch = 1f,
+                        life = 1.1f
+                    )
+                }
 
-            Timeline.PHASE_CHAOS -> if (dist > 1f) {
-                val chaos = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
+            Timeline.isChaosLike(phase) -> if (dist > 1f) {
+                val chaos = chaosIntensity(t)
                 val dir = if (mdx == 0f) (if (rng.nextBoolean()) 1f else -1f) else sign(mdx)
                 val mainDx = (mdx * 2.2f + dir * (20f + rng.nextFloat() * 70f) * dp * (0.5f + chaos)) * audioBoost
                 spawnTear(
@@ -1351,7 +1833,7 @@ class ChaosCanvasView @JvmOverloads constructor(
                 }
             }
 
-            Timeline.PHASE_RECOVERY -> if (dist > 2f) {
+            phase == Timeline.PHASE_RECOVERY -> if (dist > 2f) {
                 spawnTear(
                     y = y,
                     halfHeight = 4f * dp + rng.nextFloat() * 8f * dp,
@@ -1397,7 +1879,6 @@ class ChaosCanvasView @JvmOverloads constructor(
         for (tear in tears) if (tear.life > 0f) tear.life -= dt
     }
 
-    /** Sums tear displacement at [y] into [tearDxOut] / [tearStretchOut] (no allocation). */
     private fun tearAt(y: Float) {
         var dx = 0f
         var stretch = 1f
@@ -1430,7 +1911,6 @@ class ChaosCanvasView @JvmOverloads constructor(
         return c * c * (3f - 2f * c)
     }
 
-    /** Deterministic hash → [0, 1). Keeps glitch patterns stable for a given timeline position. */
     private fun hash01(n: Long): Float {
         var x = n * -0x61C8864680B583EBL
         x = x xor (x ushr 29)
@@ -1447,26 +1927,34 @@ class ChaosCanvasView @JvmOverloads constructor(
         const val MAX_SLICES = 420
         const val MAX_SORT = 8
         const val MAX_RIPPLES = 12
+        const val MAX_GHOSTS = 8
+        const val MAX_POPUPS = 16
+        const val MAX_BLOCKS = 18
         const val MAX_LOG_LINES = 9
         const val MAX_LIVE_SCANLINES = 18
         const val INVALID_POINTER = -1
 
+        const val STATUS_BAR_DP = 26f
         const val AUDIO_VISUAL_GAIN = 1.4f
         const val TILT_DEADZONE = 0.12f
         const val SHAKE_THRESHOLD = 0.25f
+        const val SHAKE_BOOST_MS = 900L
         const val HEAVY_TEAR_FRACTION = 0.22f
         const val HEAVY_TEAR_COOLDOWN_MS = 250L
         const val STARVATION_WINDOW_MS = 700L
+        const val COLLAPSE_MS = 900L
 
         const val ESCAPE_TAPS = 4
         const val ESCAPE_WINDOW_MS = 1500L
         const val RIPPLE_MS = 650L
+        const val GHOST_MS = 700L
         const val SWEEP_PERIOD_MS = 1600L
         const val SCANLINE_PERIOD_MS = 1500L
         const val SCANLINE_FLASH_MS = 110L
         const val SNAP_MS = 320L
         const val BURST_MS = 220L
         const val OVERRIDE_FLASH_MS = 900L
+        const val DIALOG_WINDOW_MS = 9_000L
         const val RECOVERY_GLITCH_SLICE_MS = 260L
         const val GRAPH_POINTS = 48
         const val GRAPH_WINDOW_MS = 8000L
@@ -1480,6 +1968,8 @@ class ChaosCanvasView @JvmOverloads constructor(
         val MINT = 0xFF4BE3A6.toInt()
         val AMBER = 0xFFFFB547.toInt()
         val RED = 0xFFFF4D5E.toInt()
+        val STATUS_BG = 0xFF0C1218.toInt()
+        val STATUS_TEXT = 0xFFD7DEE6.toInt()
         val DIALOG_BG = 0xFF2D2F34.toInt()
         val DIALOG_TEXT = 0xFFE3E3E3.toInt()
         val ROBOT_GREEN = 0xFF9FC43A.toInt()
@@ -1488,5 +1978,25 @@ class ChaosCanvasView @JvmOverloads constructor(
         val LANE_COLORS = intArrayOf(MINT, AMBER, CYAN)
         val FLASH_COLORS = intArrayOf(0xFFFF0040.toInt(), 0xFF00FF66.toInt(), 0xFF2060FF.toInt(), Color.WHITE)
         val SCANLINE_COLORS = intArrayOf(Color.WHITE, 0xFFFF3060.toInt(), 0xFF30FFD0.toInt())
+        val BLOCK_COLORS = intArrayOf(
+            Color.WHITE, Color.BLACK, 0xFFFF0040.toInt(), 0xFF00FF66.toInt(),
+            0xFF2060FF.toInt(), 0xFFFFE000.toInt(), 0xFFFF00FF.toInt()
+        )
+        val POPUP_TITLES = arrayOf(
+            "System UI", "com.android.systemui", "SurfaceFlinger", "Kernel", "GPU driver",
+            "display0", "thermal-engine", "Media service", "Package manager", "binder"
+        )
+        val POPUP_BODIES = arrayOf(
+            "Process stopped unexpectedly",
+            "ANR: input dispatch timed out",
+            "vsync timeout — resetting",
+            "soft lockup on CPU0 (simulated)",
+            "EGL_BAD_ALLOC: out of memory",
+            "panel link lost — retrying",
+            "trip point 3 exceeded",
+            "codec fault 0x0000DEAD",
+            "FATAL EXCEPTION: main",
+            "transaction failed, dropping"
+        )
     }
 }

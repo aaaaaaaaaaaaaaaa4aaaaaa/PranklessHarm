@@ -30,45 +30,73 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/** The scripted, deterministic timeline (milliseconds since "Run Calibration"). */
+/**
+ * The scripted, deterministic 150 s timeline (milliseconds since "Run Calibration").
+ *
+ *  0–25 s    CLEAN      real telemetry calibration UI
+ *  25–55 s   CREEP      sparse edge warnings, faint whine, light smear
+ *  55–75 s   BREAK1     display breakdown #1 (cracks, stuck blocks, streaks, pop-ups)
+ *  75–80 s   CALM1      false calm #1 ("DIAGNOSTIC_OK")
+ *  80–103 s  CHAOS      heavy pop-up pile-up + full sensor/audio/brightness chaos
+ *  103–105 s SHUTDOWN   "critical thermal shutdown" + dying-CRT collapse
+ *  105–128 s RECOVERY   fake "No command." recovery, flickers and loops once
+ *  128–134 s CALM2      false calm #2 (dim reset illusion)
+ *  134–150 s SURGE      final surge, then clean transition to the reveal
+ *  150 s     REVEAL
+ */
 object Timeline {
-    const val CREEP_START = 4_000L
-    const val CHAOS_START = 10_000L
-    const val DIALOG_AT = 15_000L
-    const val RECOVERY_START = 19_000L
-    const val GLITCH_LOOP_START = 25_000L
-    const val GLITCH_LOOP_END = 25_900L
-    const val REVEAL_AT = 28_000L
+    const val CREEP_START = 25_000L
+    const val BREAK1_START = 55_000L
+    const val CALM1_START = 75_000L
+    const val CHAOS_START = 80_000L
+    const val DIALOG_AT = 90_000L
+    const val SHUTDOWN_START = 103_000L
+    const val RECOVERY_START = 105_000L
+    const val GLITCH_LOOP_START = 118_000L
+    const val GLITCH_LOOP_END = 119_200L
+    const val CALM2_START = 128_000L
+    const val SURGE_START = 134_000L
+    const val REVEAL_AT = 150_000L
 
-    /** Black gap before "No command." first appears. */
-    const val RECOVERY_BLACK_MS = 500L
-
-    /** "No command." flickers: [RECOVERY_FLICKER_MS] long, every [RECOVERY_FLICKER_PERIOD_MS]. */
+    const val RECOVERY_BLACK_MS = 600L
     const val RECOVERY_FLICKER_PERIOD_MS = 2_300L
     const val RECOVERY_FLICKER_MS = 140L
-
-    /** White flash at the start of the glitch loop, then a short black gap. */
     const val GLITCH_FLASH_MS = 160L
     const val GLITCH_BLACK_MS = 120L
+    const val FADE_OUT_MS = 500L
 
-    /** Fade to black before the reveal. */
-    const val FADE_OUT_MS = 450L
-
-    const val PHASE_SETUP = 0
+    const val PHASE_CLEAN = 0
     const val PHASE_CREEP = 1
-    const val PHASE_CHAOS = 2
-    const val PHASE_RECOVERY = 3
-    const val PHASE_REVEAL = 4
+    const val PHASE_BREAK1 = 2
+    const val PHASE_CALM1 = 3
+    const val PHASE_CHAOS = 4
+    const val PHASE_SHUTDOWN = 5
+    const val PHASE_RECOVERY = 6
+    const val PHASE_CALM2 = 7
+    const val PHASE_SURGE = 8
+    const val PHASE_REVEAL = 9
 
     fun phaseAt(t: Long): Int = when {
-        t < CREEP_START -> PHASE_SETUP
-        t < CHAOS_START -> PHASE_CREEP
-        t < RECOVERY_START -> PHASE_CHAOS
-        t < REVEAL_AT -> PHASE_RECOVERY
+        t < CREEP_START -> PHASE_CLEAN
+        t < BREAK1_START -> PHASE_CREEP
+        t < CALM1_START -> PHASE_BREAK1
+        t < CHAOS_START -> PHASE_CALM1
+        t < SHUTDOWN_START -> PHASE_CHAOS
+        t < RECOVERY_START -> PHASE_SHUTDOWN
+        t < CALM2_START -> PHASE_RECOVERY
+        t < SURGE_START -> PHASE_CALM2
+        t < REVEAL_AT -> PHASE_SURGE
         else -> PHASE_REVEAL
     }
 
-    /** Linear progress of [t] through [start, end), clamped to 0..1. */
+    /** Phases driven by the sliced "glitch" compositor and breakdown overlay. */
+    fun isChaosLike(phase: Int): Boolean =
+        phase == PHASE_BREAK1 || phase == PHASE_CHAOS || phase == PHASE_SHUTDOWN || phase == PHASE_SURGE
+
+    /** Phases where crash pop-ups accumulate (false calms clear them). */
+    fun allowsPopups(phase: Int): Boolean =
+        phase == PHASE_BREAK1 || phase == PHASE_CHAOS || phase == PHASE_SURGE
+
     fun fraction(t: Long, start: Long, end: Long): Float =
         ((t - start).toFloat() / (end - start).toFloat()).coerceIn(0f, 1f)
 
@@ -77,7 +105,7 @@ object Timeline {
      * the activity (backlight flicker) and the haptics (recovery thud) so they stay in sync.
      */
     fun recoveryFlickerCycle(t: Long): Long {
-        if (t < RECOVERY_START || t >= REVEAL_AT - FADE_OUT_MS) return -1L
+        if (t < RECOVERY_START || t >= CALM2_START - FADE_OUT_MS) return -1L
         if (t >= GLITCH_LOOP_START && t < GLITCH_LOOP_END) return -1L
         val local = t - RECOVERY_START
         if (local <= RECOVERY_BLACK_MS) return -1L
@@ -90,7 +118,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     private enum class Screen { SETUP, RUNNING, REVEAL }
 
     private enum class EndReason(val label: String) {
-        TIMER("28 s auto-reveal timer"),
+        TIMER("150 s auto-reveal timer"),
         ESCAPE("hidden 4-tap escape"),
         LEFT_APP("app was left mid-run")
     }
@@ -119,6 +147,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     private var lockTaskRequested = false
     private var backIntercepts = 0
     private var proximityBlackouts = 0
+    private var shakeSurges = 0
     private var dialogChoice: String? = null
 
     // ---- recovery thud bookkeeping ----
@@ -144,6 +173,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     private var accelSamples = 0
     private var hasBaseline = false
     private var shakeLevel = 0f
+    private var lastShakeSurgeAt = 0L
     private var proximityNear: Boolean? = null
     private var lastProximityBlackoutAt = 0L
 
@@ -179,16 +209,16 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         }
     }
 
-    /** Hard real-time guarantee: the reveal happens 28 s after start no matter what. */
+    /** Hard real-time guarantee: the reveal happens 150 s after start no matter what. */
     private val failsafeRevealRunnable = Runnable {
         if (screen == Screen.RUNNING) showReveal(EndReason.TIMER)
     }
 
-    /** After a fake-dialog button: fast-forward straight into the recovery bootloop. */
+    /** After a fake-dialog button: fast-forward into the thermal-shutdown collapse. */
     private val accelerateRunnable = Runnable {
         if (screen != Screen.RUNNING) return@Runnable
         val t = elapsed()
-        if (t < Timeline.RECOVERY_START) timeShiftMs += Timeline.RECOVERY_START - t
+        if (t < Timeline.SHUTDOWN_START) timeShiftMs += Timeline.SHUTDOWN_START - t
     }
 
     // ==========================================================================================
@@ -248,7 +278,6 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     }
 
     override fun onPause() {
-        // Leaving mid-run (Home, Recents, screen off): stop everything at once, land on the reveal.
         if (screen == Screen.RUNNING) showReveal(EndReason.LEFT_APP)
         unregisterSensors()
         resetBrightness()
@@ -292,6 +321,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         currentPhase = -1
         backIntercepts = 0
         proximityBlackouts = 0
+        shakeSurges = 0
         dialogChoice = null
         lastFlickerCycle = -1L
         appearThudDone = false
@@ -325,9 +355,8 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         engine.timelineMs = t
         val phase = Timeline.phaseAt(t)
         if (phase != currentPhase) {
+            onPhaseChanged(phase)
             currentPhase = phase
-            // Back is intercepted only during phases 1–3.
-            backCallback.isEnabled = phase in Timeline.PHASE_CREEP..Timeline.PHASE_RECOVERY
         }
         if (t >= Timeline.REVEAL_AT) {
             showReveal(EndReason.TIMER)
@@ -335,6 +364,16 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         }
         updateRecoveryThuds(t)
         updateBrightness(t, now, phase)
+    }
+
+    private fun onPhaseChanged(phase: Int) {
+        // Back is intercepted across every chaotic/recovery phase (not the clean intro).
+        backCallback.isEnabled = phase in Timeline.PHASE_CREEP..Timeline.PHASE_SURGE
+        if (phase == Timeline.PHASE_SHUTDOWN) {
+            // Thermal-kill: hard crash jolt as the picture starts to collapse.
+            engine.staticSnap()
+            engine.recoveryThud()
+        }
     }
 
     private fun showReveal(reason: EndReason) {
@@ -351,6 +390,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
             add(String.format(Locale.US, "Ran for:          %.1f s", ranForMs / 1000f))
             add("Ended by:         ${reason.label}")
             add("Back intercepts:  $backIntercepts")
+            add("Shake surges:     $shakeSurges")
             add("Sensor blackouts: $proximityBlackouts")
             add("Fake dialog tap:  ${dialogChoice ?: "none"}")
             add("Network / files:  never used")
@@ -416,9 +456,8 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     // Recovery thuds
     // ==========================================================================================
 
-    /** Heavy double-thump each time the "No command." screen flickers or glitches. */
     private fun updateRecoveryThuds(t: Long) {
-        if (t < Timeline.RECOVERY_START) return
+        if (t < Timeline.RECOVERY_START || t >= Timeline.CALM2_START) return
         if (!appearThudDone && t >= Timeline.RECOVERY_START + Timeline.RECOVERY_BLACK_MS) {
             appearThudDone = true
             engine.recoveryThud()
@@ -436,14 +475,12 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     // Backlight "voltage" flicker
     // ==========================================================================================
 
-    /**
-     * Drives window brightness from the timeline. Flickers are brief (≈130–200 ms) and spaced at
-     * least [SPIKE_MIN_GAP_MS] apart; outside a flicker the override is released to the system.
-     */
     private fun updateBrightness(t: Long, now: Long, phase: Int) {
         var target = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
-        if (phase == Timeline.PHASE_CHAOS && engine.audioLevel > BRIGHTNESS_AUDIO_THRESHOLD) {
+        if ((phase == Timeline.PHASE_BREAK1 || phase == Timeline.PHASE_CHAOS || phase == Timeline.PHASE_SURGE) &&
+            engine.audioLevel > BRIGHTNESS_AUDIO_THRESHOLD
+        ) {
             startBrightnessSpike(now, 70L, 60L, BRIGHTNESS_LOW, force = false)
         }
 
@@ -452,6 +489,15 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
             target = spikeLowValue
         } else if (spikeStartAt > 0L && sinceSpike < spikeLowMs + spikeHighMs) {
             target = BRIGHTNESS_HIGH
+        } else if (phase == Timeline.PHASE_SHUTDOWN) {
+            val local = t - Timeline.SHUTDOWN_START
+            val collapseStart = (Timeline.RECOVERY_START - Timeline.SHUTDOWN_START) - COLLAPSE_MS
+            target = if (local < collapseStart) {
+                if ((t / 90L) % 2L == 0L) BRIGHTNESS_HIGH else BRIGHTNESS_LOW // red strobe
+            } else {
+                val k = (local - collapseStart).toFloat() / COLLAPSE_MS
+                if (k > 0.85f) BRIGHTNESS_DEEP_LOW else BRIGHTNESS_HIGH // bright collapse → snap dark
+            }
         } else if (phase == Timeline.PHASE_RECOVERY) {
             val g = t - Timeline.GLITCH_LOOP_START
             target = when {
@@ -500,6 +546,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         accelSamples = 0
         hasBaseline = false
         shakeLevel = 0f
+        lastShakeSurgeAt = 0L
         proximityNear = null
         lastProximityBlackoutAt = 0L
         accelerometer?.let { sm.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_GAME) }
@@ -512,10 +559,6 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         sensorsRegistered = false
     }
 
-    /**
-     * Low-pass gravity → tilt relative to the pose at the start of the run; high-pass residue →
-     * shake energy. Both are handed to the renderer.
-     */
     private fun onAccelerometer(v: FloatArray) {
         if (accelSamples == 0) {
             gravity[0] = v[0]
@@ -536,22 +579,31 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         val linear = sqrt(lx * lx + ly * ly + lz * lz) / SensorManager.GRAVITY_EARTH
         shakeLevel = max(linear, shakeLevel * SHAKE_DECAY)
 
+        // Shake surge: spawn a pop-up + slice boost, with a cooldown.
+        val now = SystemClock.uptimeMillis()
+        if (shakeLevel > SHAKE_SURGE_THRESHOLD &&
+            now - lastShakeSurgeAt > SHAKE_SURGE_COOLDOWN_MS &&
+            currentPhase in Timeline.PHASE_BREAK1..Timeline.PHASE_SURGE
+        ) {
+            lastShakeSurgeAt = now
+            shakeSurges++
+            chaosView.onShake(shakeLevel)
+            engine.snap()
+        }
+
         if (!hasBaseline) return
         val g = SensorManager.GRAVITY_EARTH
-        // Right edge dipping down reads as negative x on the accelerometer.
         val tiltX = -(gravity[0] - baseline[0]) / g * TILT_GAIN
-        // Top tipping away: y falls while z rises.
         val tiltY = ((gravity[2] - baseline[2]) - (gravity[1] - baseline[1])) / g * TILT_GAIN * 0.5f
         chaosView.setMotion(tiltX, tiltY, shakeLevel)
     }
 
-    /** Covering the proximity sensor (far → near) causes a momentary blackout + static snap. */
     private fun onProximity(distance: Float, maxRange: Float) {
         val near = maxRange > 0f && distance < min(maxRange, PROXIMITY_NEAR_CM)
         val previous = proximityNear
         proximityNear = near
-        if (previous != false || !near) return // only on a far → near edge (never on the first reading)
-        if (currentPhase !in Timeline.PHASE_CREEP..Timeline.PHASE_RECOVERY) return
+        if (previous != false || !near) return
+        if (currentPhase !in Timeline.PHASE_CREEP..Timeline.PHASE_SURGE) return
         val now = SystemClock.uptimeMillis()
         if (now - lastProximityBlackoutAt < PROXIMITY_COOLDOWN_MS) return
         lastProximityBlackoutAt = now
@@ -589,10 +641,6 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
             .show(WindowInsetsCompat.Type.systemBars())
     }
 
-    /**
-     * Best-effort screen pinning. For a normal app Android shows its own "Pin app?" confirmation
-     * (or ignores the request if pinning is disabled); the user can always decline or unpin.
-     */
     private fun tryStartLockTask() {
         lockTaskRequested = try {
             startLockTask()
@@ -616,7 +664,6 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
             try {
                 stopLockTask()
             } catch (_: RuntimeException) {
-                // Not pinned or not allowed: nothing to undo.
             }
         }
         lockTaskRequested = false
@@ -643,6 +690,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     private companion object {
         const val TICK_MS = 30L
         const val ACCELERATE_DELAY_MS = 320L
+        const val COLLAPSE_MS = 900L
 
         const val BRIGHTNESS_DEEP_LOW = 0.01f
         const val BRIGHTNESS_LOW = 0.12f
@@ -655,6 +703,8 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         const val BASELINE_SAMPLES = 8
         const val TILT_GAIN = 1.6f
         const val SHAKE_DECAY = 0.9f
+        const val SHAKE_SURGE_THRESHOLD = 0.9f
+        const val SHAKE_SURGE_COOLDOWN_MS = 900L
 
         const val PROXIMITY_NEAR_CM = 5f
         const val PROXIMITY_COOLDOWN_MS = 1500L

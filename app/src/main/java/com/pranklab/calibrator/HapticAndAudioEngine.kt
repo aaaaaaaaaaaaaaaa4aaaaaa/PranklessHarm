@@ -25,12 +25,12 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Sound, vibration and (optional) flashlight effects for the calibration sequence.
+ * Sound, vibration and (optional) flashlight effects for the 150 s calibration sequence.
  *
- * - Audio: a dedicated thread synthesises 16-bit PCM into a streaming [AudioTrack]
- *   (coil whine, static bursts, rumble, buffer-stutter buzz, plus one-shot snap/thud/scratch).
- *   The live peak level of every synthesised buffer is published in [audioLevel] so the
- *   renderer and the haptics can follow the waveform.
+ * - Audio: a dedicated thread synthesises 16-bit PCM into a streaming [AudioTrack]. The texture
+ *   (coil whine, hum, static bursts, rumble, buffer-stutter buzz) is swept by the timeline, with
+ *   brief "dead-air" silence drops right before sharp burst hits. The live peak level of every
+ *   buffer is published in [audioLevel] so the renderer and the haptics can follow the waveform.
  * - Haptics + torch: a [HandlerThread] schedules amplitude-shaped [VibrationEffect] waveforms
  *   (creep ticks, drag friction, chaos surges, recovery thuds, audio-coupled bursts) and LED pulses.
  *
@@ -205,7 +205,7 @@ class HapticAndAudioEngine(context: Context) {
         thudRequest.set((SAMPLE_RATE * 0.3f).toInt())
     }
 
-    /** Sharp glitch snap (fake dialog buttons). */
+    /** Sharp glitch snap (fake dialog buttons, shake surge). */
     fun snap() {
         if (!running) return
         hapticHandler.post {
@@ -214,7 +214,7 @@ class HapticAndAudioEngine(context: Context) {
         snapRequest.set((SAMPLE_RATE * 0.16f).toInt())
     }
 
-    /** Longer static crackle + jolt for the proximity blackout. */
+    /** Longer static crackle + jolt for the proximity blackout / thermal-kill collapse. */
     fun staticSnap() {
         if (!running) return
         hapticHandler.post {
@@ -242,7 +242,7 @@ class HapticAndAudioEngine(context: Context) {
             val delay: Long = when {
                 t < Timeline.CREEP_START -> 200L
 
-                t < Timeline.CHAOS_START -> {
+                t < Timeline.BREAK1_START -> {
                     if (now >= nextCreepTickAt) {
                         // Subtle creep tick: 12–18 ms, amplitude 40–70.
                         vibrateWaveform(
@@ -254,8 +254,12 @@ class HapticAndAudioEngine(context: Context) {
                     50L
                 }
 
-                t < Timeline.RECOVERY_START -> {
-                    val p = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
+                // Calm phases: almost nothing, let the quiet sell the fake-out.
+                t in Timeline.CALM1_START until Timeline.CHAOS_START ||
+                    t in Timeline.CALM2_START until Timeline.SURGE_START -> 120L
+
+                Timeline.isChaosLike(Timeline.phaseAt(t)) -> {
+                    val p = chaosIntensityFor(t)
                     audioCoupledBurst(now)
                     if (now >= nextSurgeAt) {
                         surgeNow(force = false)
@@ -266,6 +270,7 @@ class HapticAndAudioEngine(context: Context) {
                 }
 
                 t < Timeline.REVEAL_AT -> {
+                    // Recovery idle: thuds are driven by the activity; still follow the glitch loop.
                     if (t in Timeline.GLITCH_LOOP_START until Timeline.GLITCH_LOOP_END) audioCoupledBurst(now)
                     AUDIO_POLL_MS
                 }
@@ -386,6 +391,15 @@ class HapticAndAudioEngine(context: Context) {
         var stutterProbability = 0f
     }
 
+    /** Rough chaos intensity 0..1 for a timeline position; shared shape with the renderer. */
+    private fun chaosIntensityFor(t: Long): Float = when (Timeline.phaseAt(t)) {
+        Timeline.PHASE_BREAK1 -> 0.35f + 0.45f * Timeline.fraction(t, Timeline.BREAK1_START, Timeline.CALM1_START)
+        Timeline.PHASE_CHAOS -> 0.7f + 0.3f * Timeline.fraction(t, Timeline.CHAOS_START, Timeline.SHUTDOWN_START)
+        Timeline.PHASE_SHUTDOWN -> 1f
+        Timeline.PHASE_SURGE -> 0.6f + 0.4f * Timeline.fraction(t, Timeline.SURGE_START, Timeline.REVEAL_AT)
+        else -> 0.2f
+    }
+
     private fun computeTargets(t: Long, out: AudioTargets) {
         out.whine = 0f
         out.whineHz = 12_000f
@@ -395,29 +409,55 @@ class HapticAndAudioEngine(context: Context) {
         out.rumble = 0f
         out.buzz = 0f
         out.stutterProbability = 0f
-        when {
-            t < Timeline.CREEP_START -> Unit
+        when (Timeline.phaseAt(t)) {
+            Timeline.PHASE_CLEAN -> Unit
 
-            t < Timeline.CHAOS_START -> {
-                val p = Timeline.fraction(t, Timeline.CREEP_START, Timeline.CHAOS_START)
-                out.whine = 0.010f + 0.025f * p
-                out.whineHz = 11_800f + 600f * p
+            Timeline.PHASE_CREEP -> {
+                val p = Timeline.fraction(t, Timeline.CREEP_START, Timeline.BREAK1_START)
+                out.whine = 0.010f + 0.028f * p
+                out.whineHz = 11_800f + 700f * p
                 out.hum = 0.012f * p
             }
 
-            t < Timeline.RECOVERY_START -> {
-                val p = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
-                out.whine = 0.040f + 0.020f * p
-                out.whineHz = 12_400f + 900f * p
+            Timeline.PHASE_BREAK1 -> {
+                val p = Timeline.fraction(t, Timeline.BREAK1_START, Timeline.CALM1_START)
+                out.whine = 0.040f + 0.015f * p
+                out.whineHz = 12_400f + 700f * p
                 out.hum = 0.02f
-                out.static = 0.10f + 0.28f * p
-                out.burstRatePerSec = 1.5f + 9f * p
-                out.rumble = 0.05f + 0.28f * p
-                out.buzz = 0.15f + 0.35f * p
-                out.stutterProbability = 0.01f + 0.10f * p
+                out.static = 0.10f + 0.26f * p
+                out.burstRatePerSec = 1.5f + 7f * p
+                out.rumble = 0.05f + 0.25f * p
+                out.buzz = 0.12f + 0.30f * p
+                out.stutterProbability = 0.01f + 0.08f * p
             }
 
-            t < Timeline.REVEAL_AT -> {
+            Timeline.PHASE_CALM1 -> {
+                // False calm: the whine settles and almost everything drops out.
+                out.whine = 0.012f
+                out.hum = 0.015f
+            }
+
+            Timeline.PHASE_CHAOS -> {
+                val p = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.SHUTDOWN_START)
+                out.whine = 0.050f + 0.020f * p
+                out.whineHz = 12_600f + 1000f * p
+                out.hum = 0.02f
+                out.static = 0.22f + 0.30f * p
+                out.burstRatePerSec = 5f + 11f * p
+                out.rumble = 0.18f + 0.30f * p
+                out.buzz = 0.25f + 0.35f * p
+                out.stutterProbability = 0.05f + 0.12f * p
+            }
+
+            Timeline.PHASE_SHUTDOWN -> {
+                out.static = 0.5f
+                out.burstRatePerSec = 30f
+                out.rumble = 0.4f
+                out.buzz = 0.5f
+                out.stutterProbability = 0.5f
+            }
+
+            Timeline.PHASE_RECOVERY -> {
                 out.whine = 0.008f
                 out.hum = 0.06f
                 if (t in Timeline.GLITCH_LOOP_START until Timeline.GLITCH_LOOP_END) {
@@ -428,7 +468,36 @@ class HapticAndAudioEngine(context: Context) {
                     out.rumble = 0.2f
                 }
             }
+
+            Timeline.PHASE_CALM2 -> {
+                // Second false calm: near silence, a dim hum.
+                out.hum = 0.03f
+            }
+
+            Timeline.PHASE_SURGE -> {
+                val p = Timeline.fraction(t, Timeline.SURGE_START, Timeline.REVEAL_AT)
+                out.whine = 0.045f + 0.02f * p
+                out.whineHz = 12_800f + 1200f * p
+                out.hum = 0.02f
+                out.static = 0.25f + 0.35f * p
+                out.burstRatePerSec = 6f + 16f * p
+                out.rumble = 0.25f + 0.35f * p
+                out.buzz = 0.3f + 0.4f * p
+                out.stutterProbability = 0.08f + 0.18f * p
+            }
+
+            else -> Unit
         }
+    }
+
+    /**
+     * Dead-air gate: during chaos-like phases the output briefly mutes right before a cycle
+     * boundary, then a burst hits at the boundary. Returns a 0..1 gain for the whole buffer.
+     */
+    private fun deadAirGain(t: Long): Float {
+        if (!Timeline.isChaosLike(Timeline.phaseAt(t))) return 1f
+        val pos = t % DEAD_AIR_PERIOD_MS
+        return if (pos >= DEAD_AIR_PERIOD_MS - DEAD_AIR_SILENCE_MS) 0.04f else 1f
     }
 
     private fun audioLoop() {
@@ -483,6 +552,8 @@ class HapticAndAudioEngine(context: Context) {
         var rumbleNoise = 0f
         var lastScratchNoise = 0f
         var levelFollower = 0f
+        var gainFollower = 1f
+        var lastDeadAirGain = 1f
 
         var burstLeft = 0
         var burstGain = 0f
@@ -499,12 +570,27 @@ class HapticAndAudioEngine(context: Context) {
         try {
             track.play()
             while (running) {
-                computeTargets(timelineMs, targets)
+                val tl = timelineMs
+                computeTargets(tl, targets)
                 whineLvl += (targets.whine - whineLvl) * LEVEL_SMOOTHING
                 humLvl += (targets.hum - humLvl) * LEVEL_SMOOTHING
                 staticLvl += (targets.static - staticLvl) * LEVEL_SMOOTHING
                 rumbleLvl += (targets.rumble - rumbleLvl) * LEVEL_SMOOTHING
                 buzzLvl += (targets.buzz - buzzLvl) * LEVEL_SMOOTHING
+
+                // Dead-air: fast mute on the way down, sharp burst on the way back up.
+                val targetGain = deadAirGain(tl)
+                if (targetGain < lastDeadAirGain) {
+                    gainFollower += (targetGain - gainFollower) * 0.5f
+                } else {
+                    if (lastDeadAirGain < 0.2f && targetGain >= 1f) {
+                        // Just left dead air: punch a static burst in.
+                        burstLeft = (SAMPLE_RATE * (0.06f + rnd.nextFloat() * 0.12f)).toInt()
+                        burstGain = 0.9f + rnd.nextFloat() * 0.4f
+                    }
+                    gainFollower = targetGain
+                }
+                lastDeadAirGain = targetGain
 
                 // Plain locals (no lambdas) so the sample loop below never touches boxed captures.
                 val newSnap = snapRequest.getAndSet(0)
@@ -557,7 +643,7 @@ class HapticAndAudioEngine(context: Context) {
                         burstLeft--
                         var n = rnd.nextFloat() * 2f - 1f
                         if (rnd.nextFloat() < 0.004f) n *= 3f // crackle spikes
-                        s += n * staticLvl * burstGain
+                        s += n * max(staticLvl, 0.25f) * burstGain
                     }
 
                     // Low-end rumble: 48 Hz tone + 2nd harmonic + low-passed noise.
@@ -577,27 +663,28 @@ class HapticAndAudioEngine(context: Context) {
                         s = s * 0.35f + history[i % stutterLen] * 0.9f + square * buzzLvl * 0.35f
                     }
 
-                    // One-shots.
+                    // One-shots (not affected by dead-air gate).
+                    var oneShot = 0f
                     if (snapLeft > 0) {
                         val env = snapLeft.toFloat() / snapTotal
-                        s += (rnd.nextFloat() * 2f - 1f) * 0.75f * env
+                        oneShot += (rnd.nextFloat() * 2f - 1f) * 0.75f * env
                         snapLeft--
                     }
                     if (thudLeft > 0) {
                         val env = thudLeft.toFloat() / thudTotal
                         thudPhase += TWO_PI * 62.0 / SAMPLE_RATE
-                        s += (sin(thudPhase) * 0.8 * env * env).toFloat()
+                        oneShot += (sin(thudPhase) * 0.8 * env * env).toFloat()
                         thudLeft--
                     }
                     if (scratchLeft > 0) {
                         val env = scratchLeft.toFloat() / scratchTotal
                         val n = rnd.nextFloat() * 2f - 1f
-                        s += (n - lastScratchNoise) * 0.18f * env // high-passed noise "scratch"
+                        oneShot += (n - lastScratchNoise) * 0.18f * env // high-passed noise "scratch"
                         lastScratchNoise = n
                         scratchLeft--
                     }
 
-                    mix[i] = s
+                    mix[i] = s * gainFollower + oneShot
                 }
 
                 if (!stuttering) System.arraycopy(mix, 0, history, 0, FRAMES)
@@ -644,14 +731,17 @@ class HapticAndAudioEngine(context: Context) {
         const val MASTER_GAIN = 0.8f
         const val AUDIO_JOIN_TIMEOUT_MS = 500L
 
+        const val DEAD_AIR_PERIOD_MS = 2_600L
+        const val DEAD_AIR_SILENCE_MS = 260L
+
         const val FRICTION_COOLDOWN_MS = 70L
         const val SURGE_COOLDOWN_MS = 250L
         const val AUDIO_POLL_MS = 25L
         const val AUDIO_HAPTIC_THRESHOLD = 0.38f
         const val AUDIO_HAPTIC_COOLDOWN_MS = 110L
 
-        const val MAX_TORCH_PULSES = 5
-        const val TORCH_COOLDOWN_MS = 1800L
+        const val MAX_TORCH_PULSES = 8
+        const val TORCH_COOLDOWN_MS = 2200L
         const val TORCH_PULSE_MS = 90L
     }
 }
