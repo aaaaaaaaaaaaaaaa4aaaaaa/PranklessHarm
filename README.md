@@ -1,22 +1,22 @@
 # Display Hz & Thermal Stress Calibrator (harmless prank)
 
-A self-contained Android app that looks like a display and thermal benchmark. Over 150 seconds it slides into visual, haptic and audio "chaos", shows a fake "No command." recovery bootloop, and **always** ends on a clear "Harmless Prank Simulation Complete" screen.
+A self-contained Android app that looks like a display and thermal benchmark. Over 120 seconds it slides into visual, haptic and audio "chaos", shows a fake "No command." recovery bootloop, and **always** ends on a clear "Harmless Prank Simulation Complete" screen.
 
-## Timeline (150 s)
+## Timeline (120 s, front-loaded)
 
 | Time | Phase | What happens |
 |---|---|---|
 | before start | Setup | Real telemetry: model, Android version, hardware, RAM, battery % and °C, panel Hz |
-| 0–25 s | Clean | Immersive mode, screen kept on, a screen-pinning attempt (try/catch), smooth refresh-sweep + touch grid, a simulated status bar (clock, battery, signal/Wi-Fi) |
-| 25–55 s | Creep | Sparse edge warnings, occasional flicker, faint whine, light touch smear, light haptics |
-| 55–75 s | Breakdown #1 | Cracked-LCD fracture lines, stuck/dead pixel blocks, vertical streaks, RGB scanline smears; crash pop-ups start stacking (up to 16) |
-| 75–80 s | **False calm #1** | A brief "DIAGNOSTIC_OK" banner — looks stabilised, then snaps back harder |
-| 80–103 s | Chaos | Heavy pop-up pile-up, phantom "TOUCH_GHOST" ripples, status-bar corruption, full sensor/audio/brightness/frame-pacing chaos, a tappable "System UI isn't responding" card at 90 s |
-| 103–105 s | **Thermal shutdown** | Full-red "CRITICAL THERMAL SHUTDOWN" + 3-2-1 countdown, then the whole picture collapses like a dying CRT (squash to a bright line, shrink to a dot, black) |
-| 105–128 s | Recovery | Fake "No command." screen with the Android robot, warning badge and real hardware/recovery log lines; flickers and does one glitch-reboot loop |
-| 128–134 s | **False calm #2** | A dim "RESET OK" reset illusion |
-| 134–150 s | Surge | A final 16 s of pop-ups + tearing, then a clean fade to the reveal |
-| 150 s | Reveal | Everything stops; the reveal screen offers Run Again and Exit |
+| 0–6 s | Clean | Immersive mode, screen kept on, screen-pinning attempt (try/catch), simulated status bar |
+| 6–16 s | Creep | Sparse edge warnings, occasional flicker, faint whine, light touch smear |
+| 16–34 s | Breakdown #1 | Cracked-LCD fractures, stuck/dead pixel blocks, vertical streaks, RGB smears; crash pop-ups start stacking in bursts |
+| 34–38 s | **False calm #1** | "DIAGNOSTIC_OK" — looks stabilised, then snaps back harder |
+| 38–66 s | Chaos | Dense pop-up pile-up (up to ~22), phantom "TOUCH_GHOST" ripples, status-bar corruption, full sensor/audio/brightness chaos, a tappable "System UI isn't responding" card at 46 s |
+| 66–68 s | **Thermal shutdown** | Full-red "CRITICAL THERMAL SHUTDOWN" + 3-2-1 countdown, then a dying-CRT collapse |
+| 68–90 s | Recovery | Fake "No command." screen with the Android robot and real hardware/recovery log lines; flickers and does one glitch-reboot loop |
+| 90–94 s | **False calm #2** | A dim "RESET OK" reset illusion |
+| 94–120 s | Surge | A final surge, then a clean fade to the reveal |
+| 120 s | Reveal | Everything stops; the reveal screen offers Run Again and Exit |
 
 ## Hardware coupling
 
@@ -37,7 +37,7 @@ It never draws on your real home screen or over other apps, and it does **not** 
 
 - Permissions: only `VIBRATE`, plus `CAMERA`, which is optional, asked for at runtime and used only to pulse the flash LED. No internet, storage, overlay, accessibility or device-admin access.
 - Home and Recents always work. Leaving the app mid-run stops everything immediately (`onPause`): audio, `vibrator.cancel()`, torch, `stopLockTask()`, sensor listeners and the brightness override.
-- Two independent auto-reveal paths at 150 s: the timeline tick, and a real-time failsafe `postDelayed`.
+- Two independent auto-reveal paths at 120 s: the timeline tick, and a real-time failsafe `postDelayed`.
 - Hidden escape: tap the top-left corner (96 dp square) 4 times within 1.5 s. Audio, vibration and the torch stop, `stopLockTask()` runs, system bars come back, and the reveal screen shows.
 - Back is intercepted only during phases 1–3. It triggers a tear effect and an "INPUT_OVERRIDDEN" flash, never a trap.
 - Torch pulses: 90 ms long, at most 5 per run, 1.8 s cooldown, switched off on every stop path.

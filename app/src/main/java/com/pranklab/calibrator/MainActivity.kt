@@ -31,32 +31,33 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * The scripted, deterministic 150 s timeline (milliseconds since "Run Calibration").
+ * The scripted, deterministic 120 s timeline (milliseconds since "Run Calibration").
+ * Front-loaded so the chaos arrives quickly.
  *
- *  0–25 s    CLEAN      real telemetry calibration UI
- *  25–55 s   CREEP      sparse edge warnings, faint whine, light smear
- *  55–75 s   BREAK1     display breakdown #1 (cracks, stuck blocks, streaks, pop-ups)
- *  75–80 s   CALM1      false calm #1 ("DIAGNOSTIC_OK")
- *  80–103 s  CHAOS      heavy pop-up pile-up + full sensor/audio/brightness chaos
- *  103–105 s SHUTDOWN   "critical thermal shutdown" + dying-CRT collapse
- *  105–128 s RECOVERY   fake "No command." recovery, flickers and loops once
- *  128–134 s CALM2      false calm #2 (dim reset illusion)
- *  134–150 s SURGE      final surge, then clean transition to the reveal
- *  150 s     REVEAL
+ *  0–6 s    CLEAN      real telemetry calibration UI (quick hook)
+ *  6–16 s   CREEP      sparse edge warnings, faint whine, light smear
+ *  16–34 s  BREAK1     display breakdown #1 (cracks, stuck blocks, streaks, pop-up pile-up)
+ *  34–38 s  CALM1      false calm #1 ("DIAGNOSTIC_OK")
+ *  38–66 s  CHAOS      heavy pop-up pile-up + full sensor/audio/brightness chaos
+ *  66–68 s  SHUTDOWN   "critical thermal shutdown" + dying-CRT collapse
+ *  68–90 s  RECOVERY   fake "No command." recovery, flickers and loops once
+ *  90–94 s  CALM2      false calm #2 (dim reset illusion)
+ *  94–120 s SURGE      final surge, then clean transition to the reveal
+ *  120 s    REVEAL
  */
 object Timeline {
-    const val CREEP_START = 25_000L
-    const val BREAK1_START = 55_000L
-    const val CALM1_START = 75_000L
-    const val CHAOS_START = 80_000L
-    const val DIALOG_AT = 90_000L
-    const val SHUTDOWN_START = 103_000L
-    const val RECOVERY_START = 105_000L
-    const val GLITCH_LOOP_START = 118_000L
-    const val GLITCH_LOOP_END = 119_200L
-    const val CALM2_START = 128_000L
-    const val SURGE_START = 134_000L
-    const val REVEAL_AT = 150_000L
+    const val CREEP_START = 6_000L
+    const val BREAK1_START = 16_000L
+    const val CALM1_START = 34_000L
+    const val CHAOS_START = 38_000L
+    const val DIALOG_AT = 46_000L
+    const val SHUTDOWN_START = 66_000L
+    const val RECOVERY_START = 68_000L
+    const val GLITCH_LOOP_START = 82_000L
+    const val GLITCH_LOOP_END = 83_200L
+    const val CALM2_START = 90_000L
+    const val SURGE_START = 94_000L
+    const val REVEAL_AT = 120_000L
 
     const val RECOVERY_BLACK_MS = 600L
     const val RECOVERY_FLICKER_PERIOD_MS = 2_300L

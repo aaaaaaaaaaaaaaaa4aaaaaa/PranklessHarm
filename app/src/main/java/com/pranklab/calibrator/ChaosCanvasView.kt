@@ -596,9 +596,11 @@ class ChaosCanvasView @JvmOverloads constructor(
         // Pop-ups accumulate during breakdown/chaos/surge; false calms clear them.
         if (Timeline.allowsPopups(phase)) {
             if (now >= nextPopupAt) {
-                spawnPopup(now)
                 val chaos = chaosIntensity(t)
-                nextPopupAt = now + (1500L - (900 * chaos).toLong()) + rng.nextLong(500L)
+                // Spawn in bursts so the screen fills fast; more at a time as chaos rises.
+                val burst = 1 + (chaos * 2.5f).toInt()
+                repeat(burst) { spawnPopup(now) }
+                nextPopupAt = now + (650L - (420 * chaos).toLong()) + rng.nextLong(260L)
             }
         } else if (phase == Timeline.PHASE_CALM1 || phase == Timeline.PHASE_CALM2 || phase == Timeline.PHASE_CLEAN) {
             clearPopups()
@@ -1928,7 +1930,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         const val MAX_SORT = 8
         const val MAX_RIPPLES = 12
         const val MAX_GHOSTS = 8
-        const val MAX_POPUPS = 16
+        const val MAX_POPUPS = 22
         const val MAX_BLOCKS = 18
         const val MAX_LOG_LINES = 9
         const val MAX_LIVE_SCANLINES = 18
