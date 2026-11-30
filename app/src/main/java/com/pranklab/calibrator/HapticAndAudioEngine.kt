@@ -29,7 +29,10 @@ import kotlin.random.Random
  *
  * - Audio: a dedicated thread synthesises 16-bit PCM into a streaming [AudioTrack]
  *   (coil whine, static bursts, rumble, buffer-stutter buzz, plus one-shot snap/thud/scratch).
- * - Haptics + torch: a [HandlerThread] schedules [VibrationEffect] waveforms and LED pulses.
+ *   The live peak level of every synthesised buffer is published in [audioLevel] so the
+ *   renderer and the haptics can follow the waveform.
+ * - Haptics + torch: a [HandlerThread] schedules amplitude-shaped [VibrationEffect] waveforms
+ *   (creep ticks, drag friction, chaos surges, recovery thuds, audio-coupled bursts) and LED pulses.
  *
  * Every effect follows [timelineMs], which the activity updates. [stopAll] silences everything
  * immediately and [release] tears down the threads.
@@ -59,6 +62,16 @@ class HapticAndAudioEngine(context: Context) {
     val hasTorch: Boolean
         get() = torchCameraId != null
 
+    /**
+     * Live output level (0..~1): peak |sample| of the most recent synthesised buffer, with
+     * instant attack and a short release. Written by the audio thread, readable from any thread.
+     */
+    val audioLevel: Float
+        get() = audioLevelValue
+
+    @Volatile
+    private var audioLevelValue = 0f
+
     @Volatile
     private var running = false
 
@@ -71,12 +84,17 @@ class HapticAndAudioEngine(context: Context) {
     private val thudRequest = AtomicInteger(0)
     private val scratchRequest = AtomicInteger(0)
 
-    // Torch state (touched from the haptic thread and from stopAll()).
-    @Volatile
-    private var torchOn = false
+    // Haptic-thread-confined scheduling state.
+    private var nextCreepTickAt = 0L
+    private var nextSurgeAt = 0L
+    private var lastSurgeAt = 0L
+    private var lastFrictionAt = 0L
+    private var lastAudioHapticAt = 0L
     private var torchPulses = 0
     private var lastTorchPulseAt = 0L
-    private var lastDragTickAt = 0L
+
+    @Volatile
+    private var torchOn = false
 
     private val torchOffRunnable = Runnable { setTorch(false) }
 
@@ -88,13 +106,18 @@ class HapticAndAudioEngine(context: Context) {
         if (running) return
         running = true
         timelineMs = 0L
+        audioLevelValue = 0f
         snapRequest.set(0)
         thudRequest.set(0)
         scratchRequest.set(0)
         hapticHandler.post {
+            nextCreepTickAt = 0L
+            nextSurgeAt = 0L
+            lastSurgeAt = 0L
+            lastFrictionAt = 0L
+            lastAudioHapticAt = 0L
             torchPulses = 0
             lastTorchPulseAt = 0L
-            lastDragTickAt = 0L
         }
         audioThread = Thread(::audioLoop, "calibrator-audio").apply {
             priority = Thread.MAX_PRIORITY
@@ -129,6 +152,7 @@ class HapticAndAudioEngine(context: Context) {
             }
         }
         audioThread = null
+        audioLevelValue = 0f
     }
 
     fun release() {
@@ -137,29 +161,48 @@ class HapticAndAudioEngine(context: Context) {
     }
 
     // ------------------------------------------------------------------------------------------
-    // One-shot effects
+    // Tactile profiles (all posted to the haptic thread)
     // ------------------------------------------------------------------------------------------
 
-    /** Crisp tick while the user's finger tears the screen. Throttled. */
-    fun dragTick(intensity: Float) {
+    /**
+     * Touch-drag friction tick, fired by the view roughly every 36 px of finger travel.
+     * [speed] is 0..1 (normalised drag speed) and scales the amplitude. 70 ms cooldown.
+     */
+    fun frictionTick(speed: Float) {
         if (!running) return
+        val s = speed.coerceIn(0f, 1f)
         hapticHandler.post {
             val now = SystemClock.uptimeMillis()
-            if (now - lastDragTickAt < DRAG_TICK_MIN_INTERVAL_MS) return@post
-            lastDragTickAt = now
-            val amp = (90 + 165 * intensity.coerceIn(0f, 1f)).toInt()
-            vibrateWaveform(longArrayOf(0, 7), intArrayOf(0, amp))
+            if (now - lastFrictionAt < FRICTION_COOLDOWN_MS) return@post
+            lastFrictionAt = now
+            vibrateWaveform(
+                longArrayOf(0, 8L + (6 * s).toLong()),
+                intArrayOf(0, (50 + 205 * s).toInt())
+            )
         }
-        scratchRequest.set((SAMPLE_RATE * 0.035f).toInt())
+        scratchRequest.set((SAMPLE_RATE * (0.02f + 0.03f * s)).toInt())
     }
 
-    /** Heavy thud used when the Back gesture is intercepted. */
-    fun thud() {
+    /** Chaos surge: sharp double pulse for heavy tears. Cooldown-limited. */
+    fun surge() {
+        if (!running) return
+        hapticHandler.post { surgeNow(force = false) }
+    }
+
+    /** Back gesture intercepted: surge pulse (never skipped) + low audio thud. */
+    fun backSurge() {
+        if (!running) return
+        hapticHandler.post { surgeNow(force = true) }
+        thudRequest.set((SAMPLE_RATE * 0.22f).toInt())
+    }
+
+    /** Heavy double-thump that accompanies a flicker of the "No command." screen. */
+    fun recoveryThud() {
         if (!running) return
         hapticHandler.post {
-            vibrateWaveform(longArrayOf(0, 45, 25, 20), intArrayOf(0, 255, 0, 140))
+            vibrateWaveform(longArrayOf(0, 70, 90, 110), intArrayOf(0, 255, 0, 210))
         }
-        thudRequest.set((SAMPLE_RATE * 0.22f).toInt())
+        thudRequest.set((SAMPLE_RATE * 0.3f).toInt())
     }
 
     /** Sharp glitch snap (fake dialog buttons). */
@@ -171,6 +214,22 @@ class HapticAndAudioEngine(context: Context) {
         snapRequest.set((SAMPLE_RATE * 0.16f).toInt())
     }
 
+    /** Longer static crackle + jolt for the proximity blackout. */
+    fun staticSnap() {
+        if (!running) return
+        hapticHandler.post {
+            vibrateWaveform(longArrayOf(0, 25, 35, 25, 35, 50), intArrayOf(0, 200, 0, 160, 0, 255))
+        }
+        snapRequest.set((SAMPLE_RATE * 0.38f).toInt())
+    }
+
+    private fun surgeNow(force: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        if (!force && now - lastSurgeAt < SURGE_COOLDOWN_MS) return
+        lastSurgeAt = now
+        vibrateWaveform(longArrayOf(0, 35, 50, 85), intArrayOf(0, 180, 0, 255))
+    }
+
     // ------------------------------------------------------------------------------------------
     // Haptic / torch scheduler
     // ------------------------------------------------------------------------------------------
@@ -179,44 +238,36 @@ class HapticAndAudioEngine(context: Context) {
         override fun run() {
             if (!running) return
             val t = timelineMs
+            val now = SystemClock.uptimeMillis()
             val delay: Long = when {
                 t < Timeline.CREEP_START -> 200L
 
                 t < Timeline.CHAOS_START -> {
-                    // Tiny, spaced 10–20 ms ticks.
-                    vibrateWaveform(longArrayOf(0, 10L + hapticRng.nextInt(11)), intArrayOf(0, 50))
-                    1100L + hapticRng.nextInt(600)
+                    if (now >= nextCreepTickAt) {
+                        // Subtle creep tick: 12–18 ms, amplitude 40–70.
+                        vibrateWaveform(
+                            longArrayOf(0, 12L + hapticRng.nextInt(7)),
+                            intArrayOf(0, 40 + hapticRng.nextInt(31))
+                        )
+                        nextCreepTickAt = now + 1100L + hapticRng.nextInt(600)
+                    }
+                    50L
                 }
 
                 t < Timeline.RECOVERY_START -> {
                     val p = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
-                    when (hapticRng.nextInt(3)) {
-                        0 -> vibrateWaveform(
-                            longArrayOf(0, 18, 40, 12, 60, 25),
-                            intArrayOf(0, 200, 0, 140, 0, 255)
-                        )
-                        1 -> vibrateWaveform(
-                            longArrayOf(0, 40L + (60 * p).toLong()),
-                            intArrayOf(0, (110 + 145 * p).toInt())
-                        )
-                        else -> vibrateWaveform(
-                            longArrayOf(0, 8, 22, 8, 22, 8, 22, 8),
-                            intArrayOf(0, 255, 0, 230, 0, 210, 0, 180)
-                        )
+                    audioCoupledBurst(now)
+                    if (now >= nextSurgeAt) {
+                        surgeNow(force = false)
+                        nextSurgeAt = now + (2200L - (1200 * p).toLong()) + hapticRng.nextInt(500)
                     }
                     maybePulseTorch()
-                    (700L - (480 * p).toLong()) + hapticRng.nextInt(180)
+                    AUDIO_POLL_MS
                 }
 
                 t < Timeline.REVEAL_AT -> {
-                    if (t in Timeline.GLITCH_LOOP_START until Timeline.GLITCH_LOOP_END) {
-                        vibrateWaveform(longArrayOf(0, 120, 30, 200), intArrayOf(0, 255, 0, 180))
-                        420L
-                    } else {
-                        // Slow "heartbeat" while the fake recovery screen idles.
-                        vibrateWaveform(longArrayOf(0, 30, 110, 45), intArrayOf(0, 90, 0, 60))
-                        1400L
-                    }
+                    if (t in Timeline.GLITCH_LOOP_START until Timeline.GLITCH_LOOP_END) audioCoupledBurst(now)
+                    AUDIO_POLL_MS
                 }
 
                 else -> return
@@ -225,13 +276,26 @@ class HapticAndAudioEngine(context: Context) {
         }
     }
 
+    /** Vibration that follows the waveform: gated by a level threshold AND a 110 ms cooldown. */
+    private fun audioCoupledBurst(now: Long) {
+        val level = audioLevelValue
+        if (level < AUDIO_HAPTIC_THRESHOLD) return
+        if (now - lastAudioHapticAt < AUDIO_HAPTIC_COOLDOWN_MS) return
+        lastAudioHapticAt = now
+        val l = level.coerceAtMost(1f)
+        vibrateWaveform(
+            longArrayOf(0, 12L + (30 * l).toLong()),
+            intArrayOf(0, (70 + 185 * l).toInt())
+        )
+    }
+
     private fun maybePulseTorch() {
         if (!torchEnabled || torchCameraId == null) return
         if (torchPulses >= MAX_TORCH_PULSES) return
         if (!hasCameraPermission()) return
         val now = SystemClock.uptimeMillis()
         if (now - lastTorchPulseAt < TORCH_COOLDOWN_MS) return
-        if (hapticRng.nextFloat() > 0.45f) return
+        if (hapticRng.nextFloat() > 0.02f) return // polled every 25 ms → roughly one chance per ~1.2 s
         lastTorchPulseAt = now
         torchPulses++
         setTorch(true)
@@ -279,6 +343,10 @@ class HapticAndAudioEngine(context: Context) {
         }
     }
 
+    /**
+     * Amplitude-shaped waveform (API 26+). Devices without amplitude control fall back to the
+     * on/off timing pattern alone.
+     */
     private fun vibrateWaveform(timings: LongArray, amplitudes: IntArray) {
         val v = vibrator ?: return
         if (!running) return
@@ -414,6 +482,7 @@ class HapticAndAudioEngine(context: Context) {
         var buzzLvl = 0f
         var rumbleNoise = 0f
         var lastScratchNoise = 0f
+        var levelFollower = 0f
 
         var burstLeft = 0
         var burstGain = 0f
@@ -533,12 +602,20 @@ class HapticAndAudioEngine(context: Context) {
 
                 if (!stuttering) System.arraycopy(mix, 0, history, 0, FRAMES)
 
+                var peak = 0f
                 for (i in 0 until FRAMES) {
                     var v = mix[i] * MASTER_GAIN
                     // Gentle soft clip so stacked effects never hard-clip.
                     v = v / (1f + abs(v) * 0.6f)
-                    out[i] = (v.coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().toShort()
+                    v = v.coerceIn(-1f, 1f)
+                    val a = abs(v)
+                    if (a > peak) peak = a
+                    out[i] = (v * Short.MAX_VALUE).toInt().toShort()
                 }
+
+                // Publish the live level: instant attack, ~120 ms release.
+                levelFollower = if (peak > levelFollower) peak else levelFollower * LEVEL_RELEASE + peak * (1f - LEVEL_RELEASE)
+                audioLevelValue = levelFollower
 
                 val written = track.write(out, 0, FRAMES)
                 if (written < 0) break
@@ -547,6 +624,7 @@ class HapticAndAudioEngine(context: Context) {
             // Audio is cosmetic; never crash the app over it.
         } finally {
             activeTrack = null
+            audioLevelValue = 0f
             try {
                 track.pause()
                 track.flush()
@@ -562,10 +640,16 @@ class HapticAndAudioEngine(context: Context) {
         const val FRAMES = 1024
         const val TWO_PI = 2.0 * PI
         const val LEVEL_SMOOTHING = 0.08f
+        const val LEVEL_RELEASE = 0.82f
         const val MASTER_GAIN = 0.8f
         const val AUDIO_JOIN_TIMEOUT_MS = 500L
 
-        const val DRAG_TICK_MIN_INTERVAL_MS = 45L
+        const val FRICTION_COOLDOWN_MS = 70L
+        const val SURGE_COOLDOWN_MS = 250L
+        const val AUDIO_POLL_MS = 25L
+        const val AUDIO_HAPTIC_THRESHOLD = 0.38f
+        const val AUDIO_HAPTIC_COOLDOWN_MS = 110L
+
         const val MAX_TORCH_PULSES = 5
         const val TORCH_COOLDOWN_MS = 1800L
         const val TORCH_PULSE_MS = 90L

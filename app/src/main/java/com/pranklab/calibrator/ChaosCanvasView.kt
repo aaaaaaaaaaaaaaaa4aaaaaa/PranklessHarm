@@ -28,6 +28,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sign
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
@@ -41,8 +42,15 @@ import kotlin.random.Random
  *    pixel-sorted, and the whole frame is re-assembled from 6–28 px horizontal slices that shift,
  *    smear, wrap and get chromatic offsets (phase 2 and short glitch bursts).
  *
- * Touch drags add "tears" (displaced/stretched bands) under the finger. A 4-tap hidden escape
- * lives in the top-left corner. Nothing here touches the system: it is all pixels on a View.
+ * Live inputs:
+ *  - [audioLevel]: the engine's live PCM peak scales slice/tear displacement and scanline density.
+ *  - [setMotion]: accelerometer tilt steers the RGB aberration vector and smear direction;
+ *    shaking adds tears.
+ *  - [triggerBlackout]: momentary blackout (proximity sensor covered).
+ *
+ * Frame pacing is smooth (vsync) in phase 0 and deliberately irregular in phase 2.
+ * Touch drags add "tears" under the finger. A 4-tap hidden escape lives in the top-left corner.
+ * Nothing here touches the system: it is all pixels on a View.
  */
 class ChaosCanvasView @JvmOverloads constructor(
     context: Context,
@@ -53,7 +61,12 @@ class ChaosCanvasView @JvmOverloads constructor(
     interface Listener {
         fun onEscapeGesture()
         fun onSystemDialogButton(closeApp: Boolean)
-        fun onDragTear(intensity: Float)
+
+        /** Fired about every 36 px of finger travel; [speed] is normalised 0..1. */
+        fun onDragFriction(speed: Float)
+
+        /** A drag produced a very large tear. */
+        fun onHeavyTear()
     }
 
     private class Tear {
@@ -72,6 +85,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         var smear = false
         var smearSrcX = 0f
         var smearSrcW = 0f
+        var smearDir = 1f
         var chroma = 0f
     }
 
@@ -79,6 +93,9 @@ class ChaosCanvasView @JvmOverloads constructor(
 
     /** Timeline clock in ms (owned by the activity so it can be fast-forwarded). */
     var clock: () -> Long = { 0L }
+
+    /** Live audio peak level (0..~1) from the synthesis thread. */
+    var audioLevel: () -> Float = { 0f }
 
     private val metrics = resources.displayMetrics
     private val dp = metrics.density
@@ -99,6 +116,16 @@ class ChaosCanvasView @JvmOverloads constructor(
     private var jitterEmaNs = 0f
     private var frameCount = 0L
     private var measuredHz = 60f
+
+    // ---- live inputs ----
+    private var rawLevel = 0f
+    private var liveLevel = 0f
+    private var tiltX = 0f
+    private var tiltY = 0f
+    private var shake = 0f
+    private var chromaDirX = 1f
+    private var chromaDirY = 0f
+    private var blackoutUntil = 0L
 
     // ---- scene recording / capture ----
     private val picture = Picture()
@@ -141,7 +168,10 @@ class ChaosCanvasView @JvmOverloads constructor(
     private var trackingPointerId = INVALID_POINTER
     private var lastTouchX = 0f
     private var lastTouchY = 0f
-    private var lastDragCallbackAt = 0L
+    private var lastMoveEventTime = 0L
+    private var dragTravel = 0f
+    private val frictionStepPx = max(36f, 12f * dp) // ≈36 px on most phones
+    private var lastHeavyTearAt = 0L
     private var escapeTaps = 0
     private var lastEscapeTapAt = 0L
     private val escapeZonePx = 96f * dp
@@ -268,23 +298,50 @@ class ChaosCanvasView @JvmOverloads constructor(
         snapUntil = 0L
         burstUntil = 0L
         overrideFlashUntil = 0L
+        blackoutUntil = 0L
         dialogDismissed = false
         dialogVisible = false
         escapeTaps = 0
         trackingPointerId = INVALID_POINTER
+        dragTravel = 0f
+        lastHeavyTearAt = 0L
         lastFrameNs = 0L
         lastFrameUptime = 0L
         frameEmaNs = 0f
         jitterEmaNs = 0f
         frameCount = 0L
         measuredHz = panelHz
+        rawLevel = 0f
+        liveLevel = 0f
+        tiltX = 0f
+        tiltY = 0f
+        shake = 0f
         postInvalidateOnAnimation()
     }
 
     fun stop() {
         running = false
         dialogVisible = false
+        blackoutUntil = 0L
         for (t in tears) t.life = 0f
+    }
+
+    /**
+     * Accelerometer input, relative to the pose at the start of the run.
+     * [x]/[y] are tilt in -1..1 (right edge down = +x, top tipped away = +y); [shakeAmount] is 0..~2.
+     */
+    fun setMotion(x: Float, y: Float, shakeAmount: Float) {
+        tiltX = x.coerceIn(-1f, 1f)
+        tiltY = y.coerceIn(-1f, 1f)
+        shake = shakeAmount.coerceIn(0f, 2f)
+    }
+
+    /** Momentary blackout (proximity covered); a slice burst follows when the picture returns. */
+    fun triggerBlackout(durationMs: Long) {
+        if (!running) return
+        val now = SystemClock.uptimeMillis()
+        blackoutUntil = now + durationMs
+        burstUntil = blackoutUntil + BURST_MS
     }
 
     /** Back gesture intercepted: violent tear burst + "INPUT_OVERRIDDEN" flash. */
@@ -359,6 +416,13 @@ class ChaosCanvasView @JvmOverloads constructor(
         decayTears(dt)
 
         val phase = min(Timeline.phaseAt(t), Timeline.PHASE_RECOVERY)
+        sampleLiveInputs(phase, w, h)
+
+        if (now < blackoutUntil) {
+            canvas.drawColor(Color.BLACK)
+            if (running) scheduleNextFrame(phase, t)
+            return
+        }
 
         val rec = picture.beginRecording(width, height)
         if (phase == Timeline.PHASE_RECOVERY) drawRecovery(rec, t, w, h) else drawBenchmark(rec, t, phase, w, h, now)
@@ -367,26 +431,83 @@ class ChaosCanvasView @JvmOverloads constructor(
         val snapping = now < snapUntil
         val bursting = now < burstUntil
         val recoveryGlitch = t >= Timeline.GLITCH_LOOP_START && t < Timeline.GLITCH_LOOP_START + RECOVERY_GLITCH_SLICE_MS
+        var sliced = false
         if (phase == Timeline.PHASE_CHAOS || snapping || bursting || recoveryGlitch) {
             val chaos = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
-            val intensity = if (snapping || bursting || recoveryGlitch) 1f else 0.08f + 0.92f * chaos * chaos
+            val intensity = if (snapping || bursting || recoveryGlitch) {
+                1f
+            } else {
+                (0.08f + 0.92f * chaos * chaos + shake * 0.25f).coerceAtMost(1f)
+            }
             val invert = snapping && (now / 45L) % 2L == 0L
-            if (!composeSliced(canvas, now, intensity, invert, w, h)) composeDirect(canvas, t, phase, w, h)
-        } else {
-            composeDirect(canvas, t, phase, w, h)
+            sliced = composeSliced(canvas, now, intensity, invert, w, h)
         }
+        if (!sliced) composeDirect(canvas, t, phase, w, h)
 
+        drawLiveScanlines(canvas, t, phase, w, h)
         if (phase == Timeline.PHASE_CHAOS) drawSystemDialog(canvas, t, w, h) else dialogVisible = false
         if (now < overrideFlashUntil) drawOverrideFlash(canvas, now, w, h)
 
-        if (running) postInvalidateOnAnimation()
+        if (running) scheduleNextFrame(phase, t)
+    }
+
+    /**
+     * Frame pacing: vsync-locked in phases 0–1, deliberately irregular (driver-starved) in phase 2,
+     * with occasional hitches during recovery. Touch input keeps arriving during a stall, so drags
+     * land late and in chunks, which is what makes them feel sluggish.
+     */
+    private fun scheduleNextFrame(phase: Int, t: Long) {
+        val stall: Long = when (phase) {
+            Timeline.PHASE_CHAOS -> {
+                val chaos = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
+                val window = t / STARVATION_WINDOW_MS
+                when {
+                    // Long "driver starvation" hitch in some windows, rarer early on.
+                    hash01(window + 901L) < 0.25f * chaos && (t % STARVATION_WINDOW_MS) < 60L ->
+                        180L + (hash01(window) * 90f).toLong()
+                    rng.nextFloat() < 0.12f + 0.40f * chaos ->
+                        24L + (rng.nextFloat() * (40f + 120f * chaos)).toLong()
+                    else -> 0L
+                }
+            }
+            Timeline.PHASE_RECOVERY -> if (rng.nextFloat() < 0.06f) 60L + rng.nextLong(120L) else 0L
+            else -> 0L
+        }
+        if (stall > 0L) postInvalidateDelayed(stall) else postInvalidateOnAnimation()
+    }
+
+    private fun sampleLiveInputs(phase: Int, w: Float, h: Float) {
+        rawLevel = audioLevel().coerceIn(0f, 1f)
+        liveLevel = (rawLevel * AUDIO_VISUAL_GAIN).coerceIn(0f, 1f)
+
+        // RGB aberration vector follows tilt; with the phone held still it rests horizontal.
+        val mag = sqrt(tiltX * tiltX + tiltY * tiltY)
+        if (mag > TILT_DEADZONE) {
+            chromaDirX = tiltX / mag
+            chromaDirY = tiltY / mag
+        } else {
+            chromaDirX = 1f
+            chromaDirY = 0f
+        }
+
+        // Shaking the phone shakes the picture apart.
+        if (phase >= Timeline.PHASE_CREEP && shake > SHAKE_THRESHOLD && rng.nextFloat() < shake * 0.35f) {
+            val strength = if (phase == Timeline.PHASE_CREEP) 0.04f else 0.25f
+            spawnTear(
+                y = rng.nextFloat() * h,
+                halfHeight = (4f + rng.nextFloat() * 18f) * dp,
+                dx = (rng.nextFloat() * 2f - 1f + tiltX) * w * strength * shake,
+                stretch = 1f,
+                life = 0.5f
+            )
+        }
     }
 
     private fun trackFrameTiming() {
         val ns = System.nanoTime()
         if (lastFrameNs != 0L) {
             val interval = ns - lastFrameNs
-            if (interval in 2_000_000L..100_000_000L) {
+            if (interval in 2_000_000L..300_000_000L) {
                 frameEmaNs = if (frameEmaNs == 0f) interval.toFloat() else frameEmaNs * 0.92f + interval * 0.08f
                 jitterEmaNs = jitterEmaNs * 0.9f + abs(interval - frameEmaNs) * 0.1f
             }
@@ -403,7 +524,7 @@ class ChaosCanvasView @JvmOverloads constructor(
 
         var n = 0
         for (tear in tears) {
-            if (tear.life <= 0f || n >= MAX_BANDS - 2) continue
+            if (tear.life <= 0f || n >= MAX_BANDS - 4) continue
             val k = tear.life / tear.maxLife
             bandTop[n] = tear.y - tear.halfHeight
             bandBottom[n] = tear.y + tear.halfHeight
@@ -418,21 +539,29 @@ class ChaosCanvasView @JvmOverloads constructor(
             val cycle = local / SCANLINE_PERIOD_MS
             if (local % SCANLINE_PERIOD_MS < SCANLINE_FLASH_MS) {
                 scanY = hash01(cycle) * h
-                bandTop[n] = scanY - 2f * dp
-                bandBottom[n] = scanY + 2f * dp
-                bandDx[n] = (hash01(cycle + 77L) - 0.5f) * 28f * dp
+                // Band width follows the live waveform.
+                val half = (2f + liveLevel * 10f) * dp
+                bandTop[n] = scanY - half
+                bandBottom[n] = scanY + half
+                bandDx[n] = (hash01(cycle + 77L) - 0.5f) * 28f * dp * (1f + 2f * liveLevel)
                 bandStretch[n] = 1f
                 n++
             }
         } else if (phase == Timeline.PHASE_RECOVERY) {
-            val local = t - Timeline.RECOVERY_START
-            val cycle = local / RECOVERY_ROLL_PERIOD_MS
-            if (local > RECOVERY_BLACK_MS && local % RECOVERY_ROLL_PERIOD_MS < RECOVERY_ROLL_MS) {
+            val cycle = Timeline.recoveryFlickerCycle(t)
+            if (cycle >= 0L) {
                 val y = hash01(cycle + 311L) * h
                 val half = (5f + hash01(cycle + 17L) * 20f) * dp
                 bandTop[n] = y - half
                 bandBottom[n] = y + half
                 bandDx[n] = (hash01(cycle + 5L) - 0.5f) * 80f * dp
+                bandStretch[n] = 1f
+                n++
+                // Second, thinner band, displaced the other way.
+                val y2 = hash01(cycle + 913L) * h
+                bandTop[n] = y2 - 3f * dp
+                bandBottom[n] = y2 + 3f * dp
+                bandDx[n] = -bandDx[n - 1] * 1.6f
                 bandStretch[n] = 1f
                 n++
             }
@@ -507,23 +636,26 @@ class ChaosCanvasView @JvmOverloads constructor(
 
         val sx = bw / w
         val sy = bh / h
+        // Tear width follows the live waveform.
+        val audioScale = 0.6f + 1.6f * liveLevel
+        val chromaScale = 1f + liveLevel + shake * 1.5f
+        // Tilt overrides the per-slice smear direction once it is clearly felt.
+        val tiltSmearDir = if (abs(tiltX) > TILT_DEADZONE) sign(tiltX) else 0f
+
         for (i in 0 until sliceCount) {
             val s = slices[i]
             tearAt((s.top + s.bottom) * 0.5f)
-            val dx = s.dx + tearDxOut
+            val dx = s.dx * audioScale + tearDxOut
             val stretch = tearStretchOut
             if (dx == 0f && !s.smear && stretch <= 1.01f && s.chroma == 0f) continue
 
             val srcTop = (s.top * sy).toInt().coerceIn(0, bh - 1)
             val srcBottom = max(srcTop + 1, (s.bottom * sy).toInt()).coerceAtMost(bh)
 
-            if (s.smear || stretch > 1.01f) {
-                val srcW = if (s.smear) s.smearSrcW else bw / stretch
-                val srcX = if (s.smear) {
-                    s.smearSrcX
-                } else {
-                    ((bw - srcW) * 0.5f - dx * sx).coerceIn(0f, max(0f, bw - srcW))
-                }
+            if (stretch > 1.01f) {
+                // Touch tear: the band is stretched horizontally around the displaced centre.
+                val srcW = bw / stretch
+                val srcX = ((bw - srcW) * 0.5f - dx * sx).coerceIn(0f, max(0f, bw - srcW))
                 val left = srcX.toInt()
                 srcRect.set(left, srcTop, max(left + 1, (srcX + srcW).toInt()), srcBottom)
                 dstRect.set(0f, s.top, w, s.bottom)
@@ -538,11 +670,24 @@ class ChaosCanvasView @JvmOverloads constructor(
                 }
             }
 
+            if (s.smear) {
+                // Pixel-sort style streak: a thin source column dragged out to one edge.
+                val left = s.smearSrcX.toInt()
+                srcRect.set(left, srcTop, max(left + 1, (s.smearSrcX + s.smearSrcW).toInt()), srcBottom)
+                val anchor = (s.smearSrcX / sx + dx).coerceIn(0f, w)
+                val dir = if (tiltSmearDir != 0f) tiltSmearDir else s.smearDir
+                if (dir > 0f) dstRect.set(anchor, s.top, w, s.bottom) else dstRect.set(0f, s.top, anchor, s.bottom)
+                if (dstRect.width() > 1f) canvas.drawBitmap(bmp, srcRect, dstRect, slicePaint)
+            }
+
             if (s.chroma > 0f) {
+                val m = s.chroma * chromaScale
+                val ox = chromaDirX * m
+                val oy = chromaDirY * m
                 srcRect.set(0, srcTop, bw, srcBottom)
-                dstRect.set(dx + s.chroma, s.top, dx + s.chroma + w, s.bottom)
+                dstRect.set(dx + ox, s.top + oy, dx + ox + w, s.bottom + oy)
                 canvas.drawBitmap(bmp, srcRect, dstRect, redPaint)
-                dstRect.offset(-2f * s.chroma, 0f)
+                dstRect.offset(-2f * ox, -2f * oy)
                 canvas.drawBitmap(bmp, srcRect, dstRect, cyanPaint)
             }
         }
@@ -575,6 +720,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         var runLeft = 0
         var runDx = 0f
         var runSmear = false
+        var runDir = 1f
         while (y < h && n < MAX_SLICES) {
             val s = slices[n]
             val bandH = (6 + rng.nextInt(23)) * unit // 6–28 px bands (scaled on dense screens)
@@ -585,17 +731,20 @@ class ChaosCanvasView @JvmOverloads constructor(
                 val displaced = rng.nextFloat() < 0.15f + 0.65f * intensity
                 runDx = if (displaced) {
                     val far = if (rng.nextFloat() < 0.15f) 2.2f else 1f
-                    (rng.nextFloat() * 2f - 1f) * w * (0.03f + 0.27f * intensity) * far
+                    // Tilt biases which way the bands slide.
+                    (rng.nextFloat() * 2f - 1f + tiltX * 0.8f) * w * (0.03f + 0.27f * intensity) * far
                 } else {
                     0f
                 }
                 runSmear = displaced && rng.nextFloat() < 0.10f + 0.35f * intensity
+                runDir = if (rng.nextBoolean()) 1f else -1f
             }
             runLeft--
             s.dx = if (runDx != 0f) runDx + (rng.nextFloat() - 0.5f) * 6f * dp else 0f
             s.smear = runSmear
+            s.smearDir = runDir
             if (s.smear) {
-                s.smearSrcW = max(2f, bw * (0.01f + rng.nextFloat() * 0.07f))
+                s.smearSrcW = max(1f, bw * (0.002f + rng.nextFloat() * 0.01f))
                 s.smearSrcX = rng.nextFloat() * (bw - s.smearSrcW)
             }
             s.chroma = if (rng.nextFloat() < 0.06f + 0.22f * intensity) (2f + rng.nextFloat() * 10f) * dp else 0f
@@ -611,7 +760,7 @@ class ChaosCanvasView @JvmOverloads constructor(
             sortX0[i] = rng.nextInt(max(1, bw / 2))
             sortLen[i] = max(8, ((bw - sortX0[i]) * (0.4f + 0.6f * rng.nextFloat())).toInt())
                 .coerceAtMost(bw - sortX0[i])
-            sortDescending[i] = rng.nextBoolean()
+            sortDescending[i] = if (abs(tiltX) > TILT_DEADZONE) tiltX < 0f else rng.nextBoolean()
         }
     }
 
@@ -638,6 +787,21 @@ class ChaosCanvasView @JvmOverloads constructor(
                 }
                 bmp.setPixels(rowBuf, 0, len, x0, row, len, 1)
             }
+        }
+    }
+
+    /** Scanline density driven directly by the live audio level (phases 2–3). */
+    private fun drawLiveScanlines(c: Canvas, t: Long, phase: Int, w: Float, h: Float) {
+        if (phase < Timeline.PHASE_CHAOS) return
+        if (phase == Timeline.PHASE_RECOVERY && t - Timeline.RECOVERY_START < Timeline.RECOVERY_BLACK_MS) return
+        val count = (liveLevel * MAX_LIVE_SCANLINES).toInt()
+        for (i in 0 until count) {
+            val y = rng.nextFloat() * h
+            val thick = (0.6f + rng.nextFloat() * 1.6f) * dp
+            fillPaint.color = if (phase == Timeline.PHASE_RECOVERY) Color.WHITE else SCANLINE_COLORS[i % SCANLINE_COLORS.size]
+            fillPaint.alpha = (40f + 140f * liveLevel * rng.nextFloat()).toInt()
+            val x0 = if (rng.nextFloat() < 0.3f) rng.nextFloat() * w * 0.5f else 0f
+            c.drawRect(x0, y, w, y + thick, fillPaint)
         }
     }
 
@@ -912,15 +1076,15 @@ class ChaosCanvasView @JvmOverloads constructor(
     private fun drawRecovery(c: Canvas, t: Long, w: Float, h: Float) {
         c.drawColor(Color.BLACK)
         val local = t - Timeline.RECOVERY_START
-        if (local < RECOVERY_BLACK_MS) return
+        if (local < Timeline.RECOVERY_BLACK_MS) return
 
         if (t >= Timeline.GLITCH_LOOP_START && t < Timeline.GLITCH_LOOP_END) {
             val g = t - Timeline.GLITCH_LOOP_START
-            if (g < GLITCH_FLASH_MS) {
+            if (g < Timeline.GLITCH_FLASH_MS) {
                 c.drawColor(0xFFDADADA.toInt())
                 return
             }
-            if (g < GLITCH_FLASH_MS + 120L) return
+            if (g < Timeline.GLITCH_FLASH_MS + 120L) return
             c.drawText(manufacturerLabel, w / 2f, h / 2f, logoPaint)
             return
         }
@@ -935,7 +1099,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         val shown = if (t >= Timeline.GLITCH_LOOP_END) {
             ((t - Timeline.GLITCH_LOOP_END) / 110L).toInt() + 1
         } else {
-            ((local - RECOVERY_BLACK_MS) / 240L).toInt() + 1
+            ((local - Timeline.RECOVERY_BLACK_MS) / 240L).toInt() + 1
         }
         val visible = min(recoveryLines.size, shown)
         val first = max(0, visible - MAX_LOG_LINES)
@@ -948,10 +1112,10 @@ class ChaosCanvasView @JvmOverloads constructor(
             y += lineH
         }
 
-        val fadeStart = Timeline.REVEAL_AT - FADE_OUT_MS
+        val fadeStart = Timeline.REVEAL_AT - Timeline.FADE_OUT_MS
         if (t > fadeStart) {
             fillPaint.color = Color.BLACK
-            fillPaint.alpha = (((t - fadeStart) / FADE_OUT_MS.toFloat()) * 255f).toInt().coerceIn(0, 255)
+            fillPaint.alpha = (((t - fadeStart) / Timeline.FADE_OUT_MS.toFloat()) * 255f).toInt().coerceIn(0, 255)
             c.drawRect(0f, 0f, w, h, fillPaint)
         }
     }
@@ -1035,6 +1199,7 @@ class ChaosCanvasView @JvmOverloads constructor(
                 val i = event.actionIndex
                 val x = event.getX(i)
                 val y = event.getY(i)
+                // The hidden escape is checked first and always works, in every phase.
                 if (x <= escapeZonePx && y <= escapeZonePx) {
                     registerEscapeTap(now)
                     return true
@@ -1054,6 +1219,8 @@ class ChaosCanvasView @JvmOverloads constructor(
                     trackingPointerId = event.getPointerId(i)
                     lastTouchX = x
                     lastTouchY = y
+                    lastMoveEventTime = event.eventTime
+                    dragTravel = 0f
                 }
             }
 
@@ -1061,9 +1228,14 @@ class ChaosCanvasView @JvmOverloads constructor(
                 val idx = event.findPointerIndex(trackingPointerId)
                 if (idx >= 0) {
                     for (hIdx in 0 until event.historySize) {
-                        handleDrag(event.getHistoricalX(idx, hIdx), event.getHistoricalY(idx, hIdx), now)
+                        handleDrag(
+                            event.getHistoricalX(idx, hIdx),
+                            event.getHistoricalY(idx, hIdx),
+                            event.getHistoricalEventTime(hIdx),
+                            now
+                        )
                     }
-                    handleDrag(event.getX(idx), event.getY(idx), now)
+                    handleDrag(event.getX(idx), event.getY(idx), event.eventTime, now)
                 }
             }
 
@@ -1116,34 +1288,50 @@ class ChaosCanvasView @JvmOverloads constructor(
         listener?.onSystemDialogButton(closeApp)
     }
 
-    private fun handleDrag(x: Float, y: Float, now: Long) {
+    private fun handleDrag(x: Float, y: Float, eventTime: Long, now: Long) {
         val mdx = x - lastTouchX
         val mdy = y - lastTouchY
+        val dtMs = (eventTime - lastMoveEventTime).coerceAtLeast(1L)
         lastTouchX = x
         lastTouchY = y
+        lastMoveEventTime = eventTime
+        val dist = hypot(mdx, mdy)
+        val speedNorm = ((dist / dtMs) / (2.5f * dp)).coerceIn(0f, 1f) // 2.5 dp/ms ≈ a fast flick
         val t = clock()
-        val speed = hypot(mdx, mdy)
-        when (Timeline.phaseAt(t)) {
+        val phase = Timeline.phaseAt(t)
+
+        // Friction ticks every ~36 px of travel (phases 1–3); the engine adds a 70 ms cooldown.
+        if (phase in Timeline.PHASE_CREEP..Timeline.PHASE_RECOVERY) {
+            dragTravel += dist
+            if (dragTravel >= frictionStepPx) {
+                dragTravel %= frictionStepPx
+                listener?.onDragFriction(max(0.15f, speedNorm))
+            }
+        }
+
+        // Live waveform widens the tears.
+        val audioBoost = 1f + 2f * liveLevel
+        when (phase) {
             Timeline.PHASE_SETUP -> if (now - lastRippleAt > 70L) addRipple(x, y, now)
 
-            Timeline.PHASE_CREEP -> if (speed > 2f) {
+            Timeline.PHASE_CREEP -> if (dist > 2f) {
                 val dir = if (mdx == 0f) 1f else sign(mdx)
                 spawnTear(
                     y = y,
-                    halfHeight = 3f * dp + rng.nextFloat() * 3f * dp,
-                    dx = (mdx * 0.4f + dir * 2f * dp).coerceIn(-12f * dp, 12f * dp),
+                    halfHeight = (3f * dp + rng.nextFloat() * 3f * dp) * (1f + liveLevel),
+                    dx = ((mdx * 0.4f + dir * 2f * dp) * audioBoost).coerceIn(-14f * dp, 14f * dp),
                     stretch = 1f,
                     life = 1.1f
                 )
             }
 
-            Timeline.PHASE_CHAOS -> if (speed > 1f) {
+            Timeline.PHASE_CHAOS -> if (dist > 1f) {
                 val chaos = Timeline.fraction(t, Timeline.CHAOS_START, Timeline.RECOVERY_START)
                 val dir = if (mdx == 0f) (if (rng.nextBoolean()) 1f else -1f) else sign(mdx)
-                val mainDx = mdx * 2.2f + dir * (20f + rng.nextFloat() * 70f) * dp * (0.5f + chaos)
+                val mainDx = (mdx * 2.2f + dir * (20f + rng.nextFloat() * 70f) * dp * (0.5f + chaos)) * audioBoost
                 spawnTear(
                     y = y,
-                    halfHeight = (6f + rng.nextFloat() * 14f) * dp,
+                    halfHeight = (6f + rng.nextFloat() * 14f) * dp * (1f + liveLevel),
                     dx = mainDx,
                     stretch = if (rng.nextFloat() < 0.35f) 1.5f + rng.nextFloat() * 4f else 1f,
                     life = 0.8f
@@ -1157,26 +1345,22 @@ class ChaosCanvasView @JvmOverloads constructor(
                         life = 0.6f
                     )
                 }
-                fireDragCallback(now, (speed / (40f * dp)).coerceIn(0.2f, 1f))
+                if (abs(mainDx) > width * HEAVY_TEAR_FRACTION && now - lastHeavyTearAt > HEAVY_TEAR_COOLDOWN_MS) {
+                    lastHeavyTearAt = now
+                    listener?.onHeavyTear()
+                }
             }
 
-            Timeline.PHASE_RECOVERY -> if (speed > 2f) {
+            Timeline.PHASE_RECOVERY -> if (dist > 2f) {
                 spawnTear(
                     y = y,
                     halfHeight = 4f * dp + rng.nextFloat() * 8f * dp,
-                    dx = mdx * 0.8f,
+                    dx = mdx * 0.8f * audioBoost,
                     stretch = 1f,
                     life = 0.6f
                 )
-                fireDragCallback(now, 0.3f)
             }
         }
-    }
-
-    private fun fireDragCallback(now: Long, intensity: Float) {
-        if (now - lastDragCallbackAt < DRAG_CALLBACK_INTERVAL_MS) return
-        lastDragCallbackAt = now
-        listener?.onDragTear(intensity)
     }
 
     private fun addRipple(x: Float, y: Float, now: Long) {
@@ -1264,11 +1448,18 @@ class ChaosCanvasView @JvmOverloads constructor(
         const val MAX_SORT = 8
         const val MAX_RIPPLES = 12
         const val MAX_LOG_LINES = 9
+        const val MAX_LIVE_SCANLINES = 18
         const val INVALID_POINTER = -1
+
+        const val AUDIO_VISUAL_GAIN = 1.4f
+        const val TILT_DEADZONE = 0.12f
+        const val SHAKE_THRESHOLD = 0.25f
+        const val HEAVY_TEAR_FRACTION = 0.22f
+        const val HEAVY_TEAR_COOLDOWN_MS = 250L
+        const val STARVATION_WINDOW_MS = 700L
 
         const val ESCAPE_TAPS = 4
         const val ESCAPE_WINDOW_MS = 1500L
-        const val DRAG_CALLBACK_INTERVAL_MS = 45L
         const val RIPPLE_MS = 650L
         const val SWEEP_PERIOD_MS = 1600L
         const val SCANLINE_PERIOD_MS = 1500L
@@ -1276,12 +1467,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         const val SNAP_MS = 320L
         const val BURST_MS = 220L
         const val OVERRIDE_FLASH_MS = 900L
-        const val RECOVERY_BLACK_MS = 500L
-        const val RECOVERY_ROLL_PERIOD_MS = 2300L
-        const val RECOVERY_ROLL_MS = 140L
         const val RECOVERY_GLITCH_SLICE_MS = 260L
-        const val GLITCH_FLASH_MS = 160L
-        const val FADE_OUT_MS = 450L
         const val GRAPH_POINTS = 48
         const val GRAPH_WINDOW_MS = 8000L
 
@@ -1301,5 +1487,6 @@ class ChaosCanvasView @JvmOverloads constructor(
         val WARNING_RED = 0xFFE53935.toInt()
         val LANE_COLORS = intArrayOf(MINT, AMBER, CYAN)
         val FLASH_COLORS = intArrayOf(0xFFFF0040.toInt(), 0xFF00FF66.toInt(), 0xFF2060FF.toInt(), Color.WHITE)
+        val SCANLINE_COLORS = intArrayOf(Color.WHITE, 0xFFFF3060.toInt(), 0xFF30FFD0.toInt())
     }
 }
