@@ -205,6 +205,18 @@ class HapticAndAudioEngine(context: Context) {
         thudRequest.set((SAMPLE_RATE * 0.3f).toInt())
     }
 
+    /** Jumpscare: a long, loud noise hit with a heavy sustained vibration. */
+    fun jumpscare() {
+        if (!running) return
+        hapticHandler.post {
+            vibrateWaveform(
+                longArrayOf(0, 500, 60, 350, 60, 250),
+                intArrayOf(0, 255, 0, 255, 0, 230)
+            )
+        }
+        snapRequest.set((SAMPLE_RATE * 0.9f).toInt())
+    }
+
     /** Sharp glitch snap (fake dialog buttons, shake surge). */
     fun snap() {
         if (!running) return
@@ -396,7 +408,8 @@ class HapticAndAudioEngine(context: Context) {
         Timeline.PHASE_BREAK1 -> 0.35f + 0.45f * Timeline.fraction(t, Timeline.BREAK1_START, Timeline.CALM1_START)
         Timeline.PHASE_CHAOS -> 0.7f + 0.3f * Timeline.fraction(t, Timeline.CHAOS_START, Timeline.SHUTDOWN_START)
         Timeline.PHASE_SHUTDOWN -> 1f
-        Timeline.PHASE_SURGE -> 0.6f + 0.4f * Timeline.fraction(t, Timeline.SURGE_START, Timeline.REVEAL_AT)
+        Timeline.PHASE_SURGE -> 0.6f + 0.4f * Timeline.fraction(t, Timeline.SURGE_START, Timeline.MAZE_START)
+        Timeline.PHASE_JUMPSCARE -> 1f
         else -> 0.2f
     }
 
@@ -475,7 +488,7 @@ class HapticAndAudioEngine(context: Context) {
             }
 
             Timeline.PHASE_SURGE -> {
-                val p = Timeline.fraction(t, Timeline.SURGE_START, Timeline.REVEAL_AT)
+                val p = Timeline.fraction(t, Timeline.SURGE_START, Timeline.MAZE_START)
                 out.whine = 0.045f + 0.02f * p
                 out.whineHz = 12_800f + 1200f * p
                 out.hum = 0.02f
@@ -484,6 +497,27 @@ class HapticAndAudioEngine(context: Context) {
                 out.rumble = 0.25f + 0.35f * p
                 out.buzz = 0.3f + 0.4f * p
                 out.stutterProbability = 0.08f + 0.18f * p
+            }
+
+            Timeline.PHASE_MAZE -> {
+                // Low dread hum + a faint sub-bass pulse; quiet so the jumpscare lands.
+                out.hum = 0.05f
+                out.rumble = 0.06f
+                out.whine = 0.006f
+            }
+
+            Timeline.PHASE_JUMPSCARE -> {
+                // Wall of noise under the one-shot scream burst.
+                out.static = 0.6f
+                out.burstRatePerSec = 55f
+                out.rumble = 0.5f
+                out.buzz = 0.6f
+                out.stutterProbability = 0.4f
+            }
+
+            Timeline.PHASE_REBOOT -> {
+                // Near silence, a faint power hum fading in.
+                out.hum = 0.02f
             }
 
             else -> Unit

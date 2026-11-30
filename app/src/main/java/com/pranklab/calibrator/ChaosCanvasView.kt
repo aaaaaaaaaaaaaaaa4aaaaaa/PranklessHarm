@@ -65,6 +65,9 @@ class ChaosCanvasView @JvmOverloads constructor(
 
         /** A drag produced a very large tear. */
         fun onHeavyTear()
+
+        /** The maze mini-game ended: [win] true if the exit was reached, false on hitting a wall. */
+        fun onMazeOutcome(win: Boolean)
     }
 
     private class Tear {
@@ -204,6 +207,21 @@ class ChaosCanvasView @JvmOverloads constructor(
     private var escapeTaps = 0
     private var lastEscapeTapAt = 0L
     private val escapeZonePx = 96f * dp
+
+    // ---- maze mini-game ----
+    private var mazeGenW = 0
+    private var mazeGenH = 0
+    private val mazePts = FloatArray(MAZE_MAX_PTS * 2)
+    private var mazePtCount = 0
+    private var mazeHalfW = 0f
+    private var mazeStartRadius = 0f
+    private var mazeExitRadius = 0f
+    private var mazeArmed = false
+    private var mazeReported = false
+    private var mazePlayerX = 0f
+    private var mazePlayerY = 0f
+    private var mazeProgress = 0f
+    private var mazeFadeInStart = 0L
 
     // ---- overlays / events ----
     private var snapUntil = 0L
@@ -355,6 +373,12 @@ class ChaosCanvasView @JvmOverloads constructor(
         shakeBoostUntil = 0L
         dialogDismissed = false
         dialogVisible = false
+        mazeGenW = 0
+        mazeGenH = 0
+        mazeArmed = false
+        mazeReported = false
+        mazeProgress = 0f
+        mazeFadeInStart = 0L
         escapeTaps = 0
         trackingPointerId = INVALID_POINTER
         dragTravel = 0f
@@ -503,6 +527,25 @@ class ChaosCanvasView @JvmOverloads constructor(
             return
         }
 
+        // The ending stages own the whole frame.
+        when (phase) {
+            Timeline.PHASE_MAZE -> {
+                drawMazeFrame(canvas, t, now, w, h)
+                if (running) postInvalidateOnAnimation()
+                return
+            }
+            Timeline.PHASE_JUMPSCARE -> {
+                drawJumpscare(canvas, t, now, w, h)
+                if (running) postInvalidateOnAnimation()
+                return
+            }
+            Timeline.PHASE_REBOOT -> {
+                drawReboot(canvas, t, w, h)
+                if (running) postInvalidateOnAnimation()
+                return
+            }
+        }
+
         // 1) Record the scene.
         val rec = picture.beginRecording(width, height)
         if (phase == Timeline.PHASE_RECOVERY) drawRecovery(rec, t, w, h) else drawBenchmark(rec, t, phase, w, h, now)
@@ -564,7 +607,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         Timeline.PHASE_SHUTDOWN -> 1f
         Timeline.PHASE_RECOVERY -> if (t in Timeline.GLITCH_LOOP_START until Timeline.GLITCH_LOOP_END) 1f else 0.2f
         Timeline.PHASE_CALM2 -> 0.03f
-        Timeline.PHASE_SURGE -> 0.6f + 0.4f * Timeline.fraction(t, Timeline.SURGE_START, Timeline.REVEAL_AT)
+        Timeline.PHASE_SURGE -> 0.6f + 0.4f * Timeline.fraction(t, Timeline.SURGE_START, Timeline.MAZE_START)
         else -> 0f
     }
 
@@ -1344,21 +1387,28 @@ class ChaosCanvasView @JvmOverloads constructor(
         popupX[slot] = hash01(now * 31L + slot) // 0..1 fraction, resolved at draw
         popupY[slot] = hash01(now * 17L + slot * 7L)
         popupAngle[slot] = (hash01(now * 13L + slot) - 0.5f) * 10f // crooked, degrees
-        popupText[slot] = rng.nextInt(POPUP_TITLES.size)
+        popupText[slot] = rng.nextInt(POPUP_APPS.size)
     }
 
     private fun clearPopups() {
         for (i in 0 until MAX_POPUPS) popupActive[i] = false
     }
 
+    /**
+     * Stacking crash dialogs styled like real Android "<app> keeps stopping" / "isn't responding"
+     * cards. They are non-interactive clutter — the run continues on its timer regardless.
+     */
     private fun drawPopups(c: Canvas, now: Long, w: Float, h: Float) {
-        val cardW = min(w * 0.82f, 360f * dp)
-        val cardH = 92f * dp
+        val cardW = min(w * 0.86f, 330f * dp)
         val spanX = w - cardW
-        val spanY = h * 0.62f
-        val top0 = h * 0.16f
+        val spanY = h * 0.60f
+        val top0 = h * 0.14f
         for (i in 0 until MAX_POPUPS) {
             if (!popupActive[i]) continue
+            val idx = popupText[i]
+            val anr = idx % 3 == 0
+            val app = POPUP_APPS[idx]
+            val cardH = if (anr) 150f * dp else 120f * dp
             val age = now - popupBorn[i]
             val appear = (age / 160f).coerceIn(0f, 1f)
             val left = popupX[i] * spanX
@@ -1367,41 +1417,50 @@ class ChaosCanvasView @JvmOverloads constructor(
             c.rotate(popupAngle[i], left + cardW / 2f, top + cardH / 2f)
             c.translate(0f, (1f - appear) * 10f * dp)
 
-            // shadow + card
-            fillPaint.color = 0x66000000
-            rectF.set(left + 2f * dp, top + 3f * dp, left + cardW + 2f * dp, top + cardH + 3f * dp)
-            c.drawRoundRect(rectF, 14f * dp, 14f * dp, fillPaint)
+            // elevation shadow
+            fillPaint.color = 0x55000000
+            rectF.set(left - 2f * dp, top + 4f * dp, left + cardW + 2f * dp, top + cardH + 6f * dp)
+            c.drawRoundRect(rectF, 28f * dp, 28f * dp, fillPaint)
+            // Material surface
             fillPaint.color = DIALOG_BG
             rectF.set(left, top, left + cardW, top + cardH)
-            c.drawRoundRect(rectF, 14f * dp, 14f * dp, fillPaint)
-            fillPaint.color = 0xFF3A2024.toInt()
-            c.drawRect(left, top, left + 4f * dp, top + cardH, fillPaint)
+            c.drawRoundRect(rectF, 28f * dp, 28f * dp, fillPaint)
 
-            // warning triangle
-            val tx = left + 26f * dp
-            val ty = top + 30f * dp
-            path.reset()
-            path.moveTo(tx, ty - 11f * dp)
-            path.lineTo(tx - 11f * dp, ty + 9f * dp)
-            path.lineTo(tx + 11f * dp, ty + 9f * dp)
-            path.close()
-            fillPaint.color = AMBER
-            c.drawPath(path, fillPaint)
-            bangPaint.textSize = 13f * dp
-            bangPaint.color = Color.BLACK
-            c.drawText("!", tx, ty + 6f * dp, bangPaint)
+            val padL = left + 24f * dp
+            // app icon (rounded square with the first letter)
+            val iconC = APP_COLORS[idx % APP_COLORS.size]
+            fillPaint.color = iconC
+            val iy = top + 24f * dp
+            rectF.set(padL, iy, padL + 34f * dp, iy + 34f * dp)
+            c.drawRoundRect(rectF, 9f * dp, 9f * dp, fillPaint)
+            bangPaint.color = Color.WHITE
+            bangPaint.textSize = 18f * dp
+            c.drawText(app.first().uppercase(Locale.US), padL + 17f * dp, iy + 24f * dp, bangPaint)
 
+            // title
             popupTitlePaint.color = DIALOG_TEXT
-            c.drawText(POPUP_TITLES[popupText[i]], left + 46f * dp, top + 26f * dp, popupTitlePaint)
-            c.drawText(POPUP_BODIES[popupText[i]], left + 46f * dp, top + 46f * dp, popupBodyPaint)
+            val title = if (anr) "$app isn't responding" else "$app keeps stopping"
+            c.drawText(title, padL + 46f * dp, top + 34f * dp, popupTitlePaint)
 
-            // fake buttons (non-functional: the run continues regardless)
-            strokePaint.style = Paint.Style.STROKE
-            strokePaint.color = 0x33FFFFFF
-            strokePaint.strokeWidth = 1f * dp
-            c.drawLine(left, top + cardH - 28f * dp, left + cardW, top + cardH - 28f * dp, strokePaint)
-            c.drawText("CLOSE", left + cardW * 0.3f, top + cardH - 9f * dp, popupBtnPaint)
-            c.drawText("REPORT", left + cardW * 0.72f, top + cardH - 9f * dp, popupBtnPaint)
+            // message
+            popupBodyPaint.color = 0xFFC7C5CA.toInt()
+            if (anr) {
+                c.drawText("Do you want to close it?", padL + 46f * dp, top + 56f * dp, popupBodyPaint)
+            }
+
+            // flat text buttons, bottom-right
+            val btnY = top + cardH - 20f * dp
+            val accent = POPUP_ACCENT
+            val muted = 0xFFC7C5CA.toInt()
+            popupBtnPaint.textAlign = Paint.Align.RIGHT
+            val primary = if (anr) "Close app" else "Close"
+            val secondary = if (anr) "Wait" else "App info"
+            popupBtnPaint.color = accent
+            c.drawText(primary, left + cardW - 24f * dp, btnY, popupBtnPaint)
+            val pw = popupBtnPaint.measureText(primary)
+            popupBtnPaint.color = muted
+            c.drawText(secondary, left + cardW - 24f * dp - pw - 28f * dp, btnY, popupBtnPaint)
+            popupBtnPaint.textAlign = Paint.Align.LEFT
             c.restore()
         }
     }
@@ -1510,6 +1569,343 @@ class ChaosCanvasView @JvmOverloads constructor(
         }
     }
 
+    // ---------------------------------------------------------------- maze mini-game
+
+    private fun generateMaze(w: Float, h: Float) {
+        mazeGenW = w.toInt()
+        mazeGenH = h.toInt()
+        mazeHalfW = (min(w, h) * 0.045f).coerceIn(15f * dp, 26f * dp)
+        mazeStartRadius = mazeHalfW * 1.7f
+        mazeExitRadius = mazeHalfW * 1.5f
+        val gen = Random(0x1A2E + w.toInt() * 31L + h.toInt())
+        val margin = 26f * dp + mazeHalfW
+        val left = margin
+        val right = w - margin
+        val topY = h * 0.17f
+        val exitY = h * 0.85f
+        fun lane(j: Float) = topY + (exitY - topY) * j + (gen.nextFloat() - 0.5f) * (exitY - topY) * 0.06f
+        val y0 = topY
+        val y1 = lane(0.26f)
+        val y2 = lane(0.52f)
+        val y3 = lane(0.78f)
+        val y4 = exitY
+        // Snake: top-right down to bottom-left. Start node is top-right (clear of the escape zone).
+        val pts = floatArrayOf(
+            right, y0, right, y1, left, y1, left, y2,
+            right, y2, right, y3, left, y3, left, y4
+        )
+        System.arraycopy(pts, 0, mazePts, 0, pts.size)
+        mazePtCount = pts.size / 2
+        mazePlayerX = pts[0]
+        mazePlayerY = pts[1]
+        mazeArmed = false
+        mazeProgress = 0f
+    }
+
+    private fun mazeStartX() = mazePts[0]
+    private fun mazeStartY() = mazePts[1]
+    private fun mazeExitX() = mazePts[(mazePtCount - 1) * 2]
+    private fun mazeExitY() = mazePts[(mazePtCount - 1) * 2 + 1]
+
+    private fun mazeDown(x: Float, y: Float) {
+        if (mazeReported || mazePtCount == 0) return
+        if (hypot(x - mazeStartX(), y - mazeStartY()) <= mazeStartRadius) {
+            mazeArmed = true
+            mazePlayerX = x
+            mazePlayerY = y
+        }
+    }
+
+    private fun mazeMove(x: Float, y: Float) {
+        if (!mazeArmed || mazeReported || mazePtCount == 0) return
+        mazePlayerX = x
+        mazePlayerY = y
+        val d = distToPath(x, y)
+        if (hypot(x - mazeExitX(), y - mazeExitY()) <= mazeExitRadius) {
+            reportMaze(true)
+        } else if (d > mazeHalfW) {
+            reportMaze(false)
+        }
+    }
+
+    private fun mazeUp() {
+        // Lifting off before the exit isn't death — grab the start node to try again.
+        if (!mazeReported) mazeArmed = false
+    }
+
+    private fun reportMaze(win: Boolean) {
+        if (mazeReported) return
+        mazeReported = true
+        mazeArmed = false
+        listener?.onMazeOutcome(win)
+    }
+
+    /** Min distance from (x,y) to the corridor polyline; also updates [mazeProgress] 0..1. */
+    private fun distToPath(x: Float, y: Float): Float {
+        var best = Float.MAX_VALUE
+        var bestProgress = 0f
+        val segs = mazePtCount - 1
+        for (i in 0 until segs) {
+            val ax = mazePts[i * 2]
+            val ay = mazePts[i * 2 + 1]
+            val bx = mazePts[i * 2 + 2]
+            val by = mazePts[i * 2 + 3]
+            val dx = bx - ax
+            val dy = by - ay
+            val len2 = dx * dx + dy * dy
+            val tt = if (len2 <= 0f) 0f else (((x - ax) * dx + (y - ay) * dy) / len2).coerceIn(0f, 1f)
+            val px = ax + dx * tt
+            val py = ay + dy * tt
+            val d = hypot(x - px, y - py)
+            if (d < best) {
+                best = d
+                bestProgress = (i + tt) / segs
+            }
+        }
+        mazeProgress = bestProgress
+        return best
+    }
+
+    private fun drawMazeFrame(c: Canvas, t: Long, now: Long, w: Float, h: Float) {
+        if (mazeGenW != w.toInt() || mazeGenH != h.toInt()) {
+            generateMaze(w, h)
+            mazeFadeInStart = now
+        }
+        c.drawColor(0xFF05070A.toInt())
+
+        // Creeping static at the edges, worse as the deadline nears.
+        val remain = ((Timeline.JUMPSCARE_START - t) / 1000f).coerceAtLeast(0f)
+        val urgency = (1f - (remain / 28f)).coerceIn(0f, 1f)
+        val edge = (6 + (urgency * 22f).toInt())
+        for (i in 0 until edge) {
+            fillPaint.color = if (rng.nextBoolean()) 0xFF101418.toInt() else Color.BLACK
+            val ex = rng.nextFloat() * w
+            val ey = rng.nextFloat() * h
+            val near = min(min(ex, w - ex), min(ey, h - ey))
+            if (near > w * 0.12f && rng.nextFloat() > urgency) continue
+            c.drawRect(ex, ey, ex + (4f + rng.nextFloat() * 30f) * dp, ey + (2f + rng.nextFloat() * 6f) * dp, fillPaint)
+        }
+
+        // Corridor (the "safe" channel).
+        path.reset()
+        path.moveTo(mazePts[0], mazePts[1])
+        for (i in 1 until mazePtCount) path.lineTo(mazePts[i * 2], mazePts[i * 2 + 1])
+        strokePaint.style = Paint.Style.STROKE
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        strokePaint.strokeJoin = Paint.Join.ROUND
+        strokePaint.strokeWidth = mazeHalfW * 2f
+        strokePaint.color = 0xFF141E28.toInt()
+        c.drawPath(path, strokePaint)
+        strokePaint.strokeWidth = mazeHalfW * 1.1f
+        strokePaint.color = 0xFF1E2E3C.toInt()
+        c.drawPath(path, strokePaint)
+        // travelling "signal" pulse along the path
+        strokePaint.strokeWidth = 2f * dp
+        strokePaint.color = CYAN
+        strokePaint.alpha = 60
+        c.drawPath(path, strokePaint)
+        strokePaint.alpha = 255
+
+        // Lurking eyes near the exit that open as you progress (dread).
+        if (mazeArmed && mazeProgress > 0.25f) {
+            val a = ((mazeProgress - 0.25f) / 0.75f).coerceIn(0f, 1f)
+            val ex = mazeExitX()
+            val ey = mazeExitY() + 60f * dp
+            fillPaint.color = RED
+            fillPaint.alpha = (120 * a * (0.5f + 0.5f * sin(now / 120f))).toInt().coerceIn(0, 255)
+            c.drawCircle(ex - 10f * dp, ey, 4f * dp, fillPaint)
+            c.drawCircle(ex + 10f * dp, ey, 4f * dp, fillPaint)
+            fillPaint.alpha = 255
+        }
+
+        // Exit node.
+        fillPaint.color = 0xFF3A0E12.toInt()
+        c.drawCircle(mazeExitX(), mazeExitY(), mazeExitRadius, fillPaint)
+        strokePaint.color = RED
+        strokePaint.strokeWidth = 2f * dp
+        c.drawCircle(mazeExitX(), mazeExitY(), mazeExitRadius, strokePaint)
+        monoPaint.color = RED
+        monoPaint.textAlign = Paint.Align.CENTER
+        c.drawText("EXIT", mazeExitX(), mazeExitY() + mazeExitRadius + 16f * dp, monoPaint)
+        monoPaint.textAlign = Paint.Align.LEFT
+
+        // Start node (pulses until grabbed).
+        val pulse = 0.5f + 0.5f * sin(now / 200f)
+        fillPaint.color = MINT
+        fillPaint.alpha = if (mazeArmed) 120 else (160 + 80 * pulse).toInt().coerceIn(0, 255)
+        c.drawCircle(mazeStartX(), mazeStartY(), mazeStartRadius * (if (mazeArmed) 0.6f else 0.8f + 0.2f * pulse), fillPaint)
+        fillPaint.alpha = 255
+
+        // Player node.
+        if (mazeArmed) {
+            fillPaint.color = CYAN
+            fillPaint.alpha = 70
+            c.drawCircle(mazePlayerX, mazePlayerY, mazeHalfW * 1.4f, fillPaint)
+            fillPaint.alpha = 255
+            c.drawCircle(mazePlayerX, mazePlayerY, 7f * dp, fillPaint)
+        }
+
+        // Fade-in from black.
+        val fade = ((now - mazeFadeInStart) / 500f).coerceIn(0f, 1f)
+        if (fade < 1f) {
+            fillPaint.color = Color.BLACK
+            fillPaint.alpha = ((1f - fade) * 255f).toInt()
+            c.drawRect(0f, 0f, w, h, fillPaint)
+            fillPaint.alpha = 255
+        }
+
+        // HUD.
+        bannerSubPaint.color = if (urgency > 0.78f && blink(t, 180L)) RED else MUTED
+        val hud = if (mazeArmed) "KEEP THE NODE ON THE PATH — DON'T LET GO" else "HOLD THE NODE · TRACE THE PATH TO THE EXIT"
+        c.drawText(hud, w / 2f, h * 0.09f, bannerSubPaint)
+        monoPaint.color = if (urgency > 0.78f) RED else MUTED
+        monoPaint.textAlign = Paint.Align.CENTER
+        c.drawText(String.format(Locale.US, "SIGNAL LOST IN %02ds", remain.toInt()), w / 2f, h * 0.12f, monoPaint)
+        monoPaint.textAlign = Paint.Align.LEFT
+    }
+
+    // ---------------------------------------------------------------- jumpscare
+
+    private fun drawJumpscare(c: Canvas, t: Long, now: Long, w: Float, h: Float) {
+        val local = t - Timeline.JUMPSCARE_START
+        // Strobe between a bright face and inverted noise.
+        val bright = (now / 45L) % 2L == 0L
+        c.drawColor(if (bright) 0xFF120000.toInt() else Color.BLACK)
+
+        // full-screen noise
+        val n = 90
+        for (i in 0 until n) {
+            val g = rng.nextInt(256)
+            fillPaint.color = Color.rgb(g, g, g)
+            fillPaint.alpha = 40 + rng.nextInt(120)
+            val y = rng.nextFloat() * h
+            c.drawRect(0f, y, w, y + (1f + rng.nextFloat() * 5f) * dp, fillPaint)
+        }
+        fillPaint.alpha = 255
+
+        val cx = w / 2f + (rng.nextFloat() - 0.5f) * 14f * dp
+        val cy = h * 0.44f + (rng.nextFloat() - 0.5f) * 14f * dp
+        val u = min(w, h) / 200f
+        val jumpDur = (Timeline.REBOOT_START - Timeline.JUMPSCARE_START).toFloat()
+        val grow = 1f + (local / jumpDur) * 0.4f
+        c.save()
+        c.translate(cx, cy)
+        c.scale(grow, grow)
+
+        // Head.
+        fillPaint.color = if (bright) 0xFFE8E2D0.toInt() else 0xFF20242A.toInt()
+        rectF.set(-55f * u, -70f * u, 55f * u, 55f * u)
+        c.drawRoundRect(rectF, 30f * u, 36f * u, fillPaint)
+        // Jaw.
+        path.reset()
+        path.moveTo(-40f * u, 40f * u)
+        path.lineTo(0f, 80f * u)
+        path.lineTo(40f * u, 40f * u)
+        path.close()
+        c.drawPath(path, fillPaint)
+
+        // Eyes: hollow glowing sockets.
+        fillPaint.color = Color.BLACK
+        c.drawOval(rectFof(-38f * u, -34f * u, -8f * u, 4f * u), fillPaint)
+        c.drawOval(rectFof(8f * u, -34f * u, 38f * u, 4f * u), fillPaint)
+        fillPaint.color = if (bright) RED else 0xFFFF2020.toInt()
+        c.drawCircle(-23f * u, -15f * u, 7f * u, fillPaint)
+        c.drawCircle(23f * u, -15f * u, 7f * u, fillPaint)
+        // glow
+        fillPaint.alpha = 90
+        c.drawCircle(-23f * u, -15f * u, 14f * u, fillPaint)
+        c.drawCircle(23f * u, -15f * u, 14f * u, fillPaint)
+        fillPaint.alpha = 255
+
+        // Mouth: jagged teeth.
+        fillPaint.color = Color.BLACK
+        rectF.set(-34f * u, 14f * u, 34f * u, 44f * u)
+        c.drawRect(rectF, fillPaint)
+        fillPaint.color = if (bright) 0xFFD8D2C0.toInt() else 0xFF30343A.toInt()
+        var tx = -34f * u
+        var downTooth = true
+        while (tx < 34f * u) {
+            path.reset()
+            if (downTooth) {
+                path.moveTo(tx, 14f * u)
+                path.lineTo(tx + 6f * u, 30f * u)
+                path.lineTo(tx + 12f * u, 14f * u)
+            } else {
+                path.moveTo(tx, 44f * u)
+                path.lineTo(tx + 6f * u, 28f * u)
+                path.lineTo(tx + 12f * u, 44f * u)
+            }
+            path.close()
+            c.drawPath(path, fillPaint)
+            tx += 12f * u
+            downTooth = !downTooth
+        }
+
+        // Cracks across the face.
+        strokePaint.style = Paint.Style.STROKE
+        strokePaint.color = Color.BLACK
+        strokePaint.strokeWidth = 1.6f * u
+        c.drawLine(-20f * u, -70f * u, -10f * u, 55f * u, strokePaint)
+        c.drawLine(30f * u, -60f * u, 10f * u, 20f * u, strokePaint)
+        c.restore()
+
+        // Chromatic tear bars over the whole thing.
+        for (i in 0 until 10) {
+            fillPaint.color = if (rng.nextBoolean()) 0xFFFF0040.toInt() else 0xFF00FFFF.toInt()
+            fillPaint.alpha = 50 + rng.nextInt(90)
+            val y = rng.nextFloat() * h
+            c.drawRect(0f, y, w, y + (3f + rng.nextFloat() * 16f) * dp, fillPaint)
+        }
+        fillPaint.alpha = 255
+    }
+
+    private fun rectFof(l: Float, t: Float, r: Float, b: Float): RectF {
+        rectF.set(l, t, r, b)
+        return rectF
+    }
+
+    // ---------------------------------------------------------------- fake reboot
+
+    private fun drawReboot(c: Canvas, t: Long, w: Float, h: Float) {
+        c.drawColor(Color.BLACK)
+        val local = t - Timeline.REBOOT_START
+        if (local < 500L) return // screen "off"
+
+        val cx = w / 2f
+        // Manufacturer wordmark.
+        c.drawText(manufacturerLabel, cx, h * 0.42f, logoPaint)
+
+        // Spinner.
+        val cy = h * 0.60f
+        val r = min(w, h) * 0.05f
+        strokePaint.style = Paint.Style.STROKE
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        strokePaint.strokeWidth = 3f * dp
+        strokePaint.color = 0xFF3A3A3A.toInt()
+        c.drawCircle(cx, cy, r, strokePaint)
+        strokePaint.color = Color.WHITE
+        val sweep = 70f
+        val start = (local / 3f) % 360f
+        rectF.set(cx - r, cy - r, cx + r, cy + r)
+        c.drawArc(rectF, start, sweep, false, strokePaint)
+
+        monoPaint.color = 0xFF9AA0A6.toInt()
+        monoPaint.textAlign = Paint.Align.CENTER
+        val dots = ".".repeat(((local / 400L) % 4L).toInt())
+        c.drawText("Starting Android$dots", cx, h * 0.72f, monoPaint)
+        monoPaint.textAlign = Paint.Align.LEFT
+
+        // Fade to black right before the reveal.
+        val dur = Timeline.REVEAL_AT - Timeline.REBOOT_START
+        val fadeStart = dur - 400L
+        if (local > fadeStart) {
+            fillPaint.color = Color.BLACK
+            fillPaint.alpha = (((local - fadeStart) / 400f) * 255f).toInt().coerceIn(0, 255)
+            c.drawRect(0f, 0f, w, h, fillPaint)
+            fillPaint.alpha = 255
+        }
+    }
+
     // ---------------------------------------------------------------- fake system dialog
 
     private fun drawSystemDialog(c: Canvas, t: Long, w: Float, h: Float) {
@@ -1522,8 +1918,8 @@ class ChaosCanvasView @JvmOverloads constructor(
         c.drawRect(0f, 0f, w, h, fillPaint)
 
         val cardW = min(w - 48f * dp, 340f * dp)
-        val cardH = 196f * dp
-        val jitter = if (hash01(t / 70L + 1234L) < 0.08f) (hash01(t / 70L) - 0.5f) * 12f * dp else 0f
+        val cardH = 160f * dp
+        val jitter = if (hash01(t / 70L + 1234L) < 0.08f) (hash01(t / 70L) - 0.5f) * 10f * dp else 0f
         val left = (w - cardW) / 2f + jitter
         val top = (h - cardH) / 2f + (1f - appear) * 12f * dp
         rectF.set(left, top, left + cardW, top + cardH)
@@ -1531,30 +1927,37 @@ class ChaosCanvasView @JvmOverloads constructor(
         fillPaint.alpha = (255 * appear).toInt()
         c.drawRoundRect(rectF, 28f * dp, 28f * dp, fillPaint)
 
-        dialogTitlePaint.alpha = (255 * appear).toInt()
-        dialogItemPaint.alpha = (255 * appear).toInt()
+        val a = (255 * appear).toInt()
+        dialogTitlePaint.color = DIALOG_TEXT
+        dialogTitlePaint.alpha = a
         c.drawText("System UI isn't responding", left + 24f * dp, top + 44f * dp, dialogTitlePaint)
+        dialogItemPaint.color = 0xFFC7C5CA.toInt()
+        dialogItemPaint.alpha = a
+        c.drawText("Do you want to close it?", left + 24f * dp, top + 74f * dp, dialogItemPaint)
 
-        closeRect.set(left, top + 70f * dp, left + cardW, top + 126f * dp)
-        waitRect.set(left, top + 126f * dp, left + cardW, top + 182f * dp)
+        // Flat text buttons, bottom-right (Material).
+        val btnBaseline = top + cardH - 22f * dp
+        popupBtnPaint.textAlign = Paint.Align.RIGHT
+        popupBtnPaint.alpha = a
+        popupBtnPaint.color = POPUP_ACCENT
+        val closeLabel = "Close app"
+        c.drawText(closeLabel, left + cardW - 24f * dp, btnBaseline, popupBtnPaint)
+        val closeW = popupBtnPaint.measureText(closeLabel)
+        popupBtnPaint.color = 0xFFC7C5CA.toInt()
+        val waitLabel = "Wait"
+        c.drawText(waitLabel, left + cardW - 24f * dp - closeW - 28f * dp, btnBaseline, popupBtnPaint)
+        val waitW = popupBtnPaint.measureText(waitLabel)
+        popupBtnPaint.textAlign = Paint.Align.LEFT
+        popupBtnPaint.alpha = 255
 
-        val iconX = left + 38f * dp
-        strokePaint.style = Paint.Style.STROKE
-        strokePaint.color = DIALOG_TEXT
-        strokePaint.alpha = (255 * appear).toInt()
-        strokePaint.strokeWidth = 2f * dp
-
-        var cy = closeRect.centerY()
-        c.drawCircle(iconX, cy, 10f * dp, strokePaint)
-        c.drawLine(iconX - 4f * dp, cy - 4f * dp, iconX + 4f * dp, cy + 4f * dp, strokePaint)
-        c.drawLine(iconX + 4f * dp, cy - 4f * dp, iconX - 4f * dp, cy + 4f * dp, strokePaint)
-        c.drawText("Close app", left + 72f * dp, cy + 6f * dp, dialogItemPaint)
-
-        cy = waitRect.centerY()
-        c.drawCircle(iconX, cy, 10f * dp, strokePaint)
-        c.drawLine(iconX, cy, iconX, cy - 6f * dp, strokePaint)
-        c.drawLine(iconX, cy, iconX + 5f * dp, cy + 2f * dp, strokePaint)
-        c.drawText("Wait", left + 72f * dp, cy + 6f * dp, dialogItemPaint)
+        // Generous tap targets around each label.
+        val btnTop = top + cardH - 46f * dp
+        val btnBottom = top + cardH
+        val closeRight = left + cardW - 8f * dp
+        val closeLeft = closeRight - closeW - 32f * dp
+        closeRect.set(closeLeft, btnTop, closeRight, btnBottom)
+        val waitRight = closeLeft - 8f * dp
+        waitRect.set(waitRight - waitW - 32f * dp, btnTop, waitRight, btnBottom)
     }
 
     // ---------------------------------------------------------------- recovery scene
@@ -1680,13 +2083,19 @@ class ChaosCanvasView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!running) return super.onTouchEvent(event)
         val now = SystemClock.uptimeMillis()
+        val inMaze = Timeline.phaseAt(clock()) == Timeline.PHASE_MAZE
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = event.actionIndex
                 val x = event.getX(i)
                 val y = event.getY(i)
+                // The hidden escape is always checked first, in every phase.
                 if (x <= escapeZonePx && y <= escapeZonePx) {
                     registerEscapeTap(now)
+                    return true
+                }
+                if (inMaze) {
+                    mazeDown(x, y)
                     return true
                 }
                 if (dialogVisible) {
@@ -1710,6 +2119,16 @@ class ChaosCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (inMaze) {
+                    val idx = event.findPointerIndex(event.getPointerId(0))
+                    if (idx >= 0) {
+                        for (hIdx in 0 until event.historySize) {
+                            mazeMove(event.getHistoricalX(idx, hIdx), event.getHistoricalY(idx, hIdx))
+                        }
+                        mazeMove(event.getX(idx), event.getY(idx))
+                    }
+                    return true
+                }
                 val idx = event.findPointerIndex(trackingPointerId)
                 if (idx >= 0) {
                     for (hIdx in 0 until event.historySize) {
@@ -1731,11 +2150,15 @@ class ChaosCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_UP -> {
+                if (inMaze) mazeUp()
                 trackingPointerId = INVALID_POINTER
                 performClick()
             }
 
-            MotionEvent.ACTION_CANCEL -> trackingPointerId = INVALID_POINTER
+            MotionEvent.ACTION_CANCEL -> {
+                if (inMaze) mazeUp()
+                trackingPointerId = INVALID_POINTER
+            }
         }
         return true
     }
@@ -1931,6 +2354,7 @@ class ChaosCanvasView @JvmOverloads constructor(
         const val MAX_RIPPLES = 12
         const val MAX_GHOSTS = 8
         const val MAX_POPUPS = 22
+        const val MAZE_MAX_PTS = 16
         const val MAX_BLOCKS = 18
         const val MAX_LOG_LINES = 9
         const val MAX_LIVE_SCANLINES = 18
@@ -1972,8 +2396,9 @@ class ChaosCanvasView @JvmOverloads constructor(
         val RED = 0xFFFF4D5E.toInt()
         val STATUS_BG = 0xFF0C1218.toInt()
         val STATUS_TEXT = 0xFFD7DEE6.toInt()
-        val DIALOG_BG = 0xFF2D2F34.toInt()
-        val DIALOG_TEXT = 0xFFE3E3E3.toInt()
+        val DIALOG_BG = 0xFF2B2930.toInt()
+        val DIALOG_TEXT = 0xFFECE6EC.toInt()
+        val POPUP_ACCENT = 0xFFA8C7FA.toInt()
         val ROBOT_GREEN = 0xFF9FC43A.toInt()
         val ROBOT_GREEN_LIGHT = 0xFFB5D65A.toInt()
         val WARNING_RED = 0xFFE53935.toInt()
@@ -1984,21 +2409,15 @@ class ChaosCanvasView @JvmOverloads constructor(
             Color.WHITE, Color.BLACK, 0xFFFF0040.toInt(), 0xFF00FF66.toInt(),
             0xFF2060FF.toInt(), 0xFFFFE000.toInt(), 0xFFFF00FF.toInt()
         )
-        val POPUP_TITLES = arrayOf(
-            "System UI", "com.android.systemui", "SurfaceFlinger", "Kernel", "GPU driver",
-            "display0", "thermal-engine", "Media service", "Package manager", "binder"
+        val POPUP_APPS = arrayOf(
+            "System UI", "Settings", "Phone", "Google Play services", "Messages",
+            "Camera", "Android System", "System UI", "Chrome", "Gboard",
+            "Contacts", "Clock", "Files", "Calendar"
         )
-        val POPUP_BODIES = arrayOf(
-            "Process stopped unexpectedly",
-            "ANR: input dispatch timed out",
-            "vsync timeout — resetting",
-            "soft lockup on CPU0 (simulated)",
-            "EGL_BAD_ALLOC: out of memory",
-            "panel link lost — retrying",
-            "trip point 3 exceeded",
-            "codec fault 0x0000DEAD",
-            "FATAL EXCEPTION: main",
-            "transaction failed, dropping"
+        val APP_COLORS = intArrayOf(
+            0xFF4285F4.toInt(), 0xFF5F6368.toInt(), 0xFF34A853.toInt(), 0xFF1A73E8.toInt(),
+            0xFF1E88E5.toInt(), 0xFF8E24AA.toInt(), 0xFF3DDC84.toInt(), 0xFFEA4335.toInt(),
+            0xFFFBBC05.toInt(), 0xFF00897B.toInt()
         )
     }
 }

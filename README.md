@@ -2,21 +2,26 @@
 
 A self-contained Android app that looks like a display and thermal benchmark. Over 120 seconds it slides into visual, haptic and audio "chaos", shows a fake "No command." recovery bootloop, and **always** ends on a clear "Harmless Prank Simulation Complete" screen.
 
-## Timeline (120 s, front-loaded)
+## Timeline (~133 s, front-loaded)
 
 | Time | Phase | What happens |
 |---|---|---|
-| before start | Setup | Real telemetry: model, Android version, hardware, RAM, battery % and °C, panel Hz |
-| 0–6 s | Clean | Immersive mode, screen kept on, screen-pinning attempt (try/catch), simulated status bar |
-| 6–16 s | Creep | Sparse edge warnings, occasional flicker, faint whine, light touch smear |
-| 16–34 s | Breakdown #1 | Cracked-LCD fractures, stuck/dead pixel blocks, vertical streaks, RGB smears; crash pop-ups start stacking in bursts |
-| 34–38 s | **False calm #1** | "DIAGNOSTIC_OK" — looks stabilised, then snaps back harder |
-| 38–66 s | Chaos | Dense pop-up pile-up (up to ~22), phantom "TOUCH_GHOST" ripples, status-bar corruption, full sensor/audio/brightness chaos, a tappable "System UI isn't responding" card at 46 s |
-| 66–68 s | **Thermal shutdown** | Full-red "CRITICAL THERMAL SHUTDOWN" + 3-2-1 countdown, then a dying-CRT collapse |
-| 68–90 s | Recovery | Fake "No command." screen with the Android robot and real hardware/recovery log lines; flickers and does one glitch-reboot loop |
-| 90–94 s | **False calm #2** | A dim "RESET OK" reset illusion |
-| 94–120 s | Surge | A final surge, then a clean fade to the reveal |
-| 120 s | Reveal | Everything stops; the reveal screen offers Run Again and Exit |
+| before start | Setup | Real telemetry; "Run Calibration" starts it |
+| 0–6 s | Clean | Immersive, screen kept on, pinning attempt, simulated status bar |
+| 6–16 s | Creep | Sparse warnings, faint whine, light smear |
+| 16–34 s | Breakdown #1 | Cracked-LCD fractures, stuck pixel blocks, streaks; crash pop-ups pile up in bursts |
+| 34–38 s | **False calm #1** | "DIAGNOSTIC_OK", then it snaps back |
+| 38–66 s | Chaos | Dense pop-up pile-up (real "keeps stopping" dialogs), phantom touches, corrupted status bar, a tappable ANR card at 46 s |
+| 66–68 s | **Thermal shutdown** | "CRITICAL THERMAL SHUTDOWN" + dying-CRT collapse |
+| 68–90 s | Recovery | Fake "No command." screen, flickers + one glitch-reboot loop |
+| 90–94 s | **False calm #2** | "RESET OK" reset illusion |
+| 94–100 s | Surge | Final surge |
+| 100–128 s | **Maze** | "Trace the path" mini-game — drag the node from start to exit without touching the dark. A deadline auto-fails if unsolved. |
+| 128–129.6 s | **Jumpscare** | Only on hitting a wall / timing out: a drawn glitch-face + scream + strobe |
+| 129.6–133.2 s | **Fake reboot** | "Starting Android…" boot animation |
+| 133.2 s | Reveal | Everything stops; Run Again / Exit |
+
+Solving the maze skips the jumpscare and goes straight to the fake reboot, then the reveal.
 
 ## Hardware coupling
 
@@ -32,6 +37,8 @@ A self-contained Android app that looks like a display and thermal benchmark. Ov
 ## What this app deliberately does NOT do
 
 It never draws on your real home screen or over other apps, and it does **not** request the "display over other apps" (`SYSTEM_ALERT_WINDOW`) permission. Every glitch — including the thermal-shutdown collapse and the "No command." bootloop — happens inside this app's own window. Pressing Home or Recents always escapes instantly to the real, untouched system. An overlay that faked system failure on top of the real launcher, where Home couldn't dismiss it, is exactly the scareware behaviour this prank refuses.
+
+It also never claims your data was stolen, sent anywhere, or held for ransom — there is no "you've been hacked", no fake data-exfiltration, no ransom or payment screen. The scares are a haunted/broken-phone illusion and a jumpscare, not a fake crime against you. No network or file access exists in the app at all.
 
 ## Safety guarantees
 

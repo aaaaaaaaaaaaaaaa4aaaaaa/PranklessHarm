@@ -42,8 +42,13 @@ import kotlin.math.sqrt
  *  66–68 s  SHUTDOWN   "critical thermal shutdown" + dying-CRT collapse
  *  68–90 s  RECOVERY   fake "No command." recovery, flickers and loops once
  *  90–94 s  CALM2      false calm #2 (dim reset illusion)
- *  94–120 s SURGE      final surge, then clean transition to the reveal
- *  120 s    REVEAL
+ *  94–100 s SURGE      final surge
+ *  100–128 s MAZE      "trace the path" maze mini-game (drag to the exit; wall = death)
+ *  128–129.6 s JUMPSCARE  drawn glitch-face + scream (only reached on death / timeout)
+ *  129.6–133.2 s REBOOT   fake "Starting Android…" reboot animation
+ *  133.2 s  REVEAL
+ *
+ * Winning the maze skips the jumpscare and goes straight to the reboot, then the reveal.
  */
 object Timeline {
     const val CREEP_START = 6_000L
@@ -57,7 +62,10 @@ object Timeline {
     const val GLITCH_LOOP_END = 83_200L
     const val CALM2_START = 90_000L
     const val SURGE_START = 94_000L
-    const val REVEAL_AT = 120_000L
+    const val MAZE_START = 100_000L
+    const val JUMPSCARE_START = 128_000L
+    const val REBOOT_START = 129_600L
+    const val REVEAL_AT = 133_200L
 
     const val RECOVERY_BLACK_MS = 600L
     const val RECOVERY_FLICKER_PERIOD_MS = 2_300L
@@ -75,7 +83,10 @@ object Timeline {
     const val PHASE_RECOVERY = 6
     const val PHASE_CALM2 = 7
     const val PHASE_SURGE = 8
-    const val PHASE_REVEAL = 9
+    const val PHASE_MAZE = 9
+    const val PHASE_JUMPSCARE = 10
+    const val PHASE_REBOOT = 11
+    const val PHASE_REVEAL = 12
 
     fun phaseAt(t: Long): Int = when {
         t < CREEP_START -> PHASE_CLEAN
@@ -86,7 +97,10 @@ object Timeline {
         t < RECOVERY_START -> PHASE_SHUTDOWN
         t < CALM2_START -> PHASE_RECOVERY
         t < SURGE_START -> PHASE_CALM2
-        t < REVEAL_AT -> PHASE_SURGE
+        t < MAZE_START -> PHASE_SURGE
+        t < JUMPSCARE_START -> PHASE_MAZE
+        t < REBOOT_START -> PHASE_JUMPSCARE
+        t < REVEAL_AT -> PHASE_REBOOT
         else -> PHASE_REVEAL
     }
 
@@ -119,7 +133,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     private enum class Screen { SETUP, RUNNING, REVEAL }
 
     private enum class EndReason(val label: String) {
-        TIMER("150 s auto-reveal timer"),
+        TIMER("auto-reveal timer"),
         ESCAPE("hidden 4-tap escape"),
         LEFT_APP("app was left mid-run")
     }
@@ -150,6 +164,8 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
     private var proximityBlackouts = 0
     private var shakeSurges = 0
     private var dialogChoice: String? = null
+    private var mazeResolved = false
+    private var mazeWon = false
 
     // ---- recovery thud bookkeeping ----
     private var lastFlickerCycle = -1L
@@ -324,6 +340,8 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
         proximityBlackouts = 0
         shakeSurges = 0
         dialogChoice = null
+        mazeResolved = false
+        mazeWon = false
         lastFlickerCycle = -1L
         appearThudDone = false
         glitchThudDone = false
@@ -369,11 +387,15 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
 
     private fun onPhaseChanged(phase: Int) {
         // Back is intercepted across every chaotic/recovery phase (not the clean intro).
-        backCallback.isEnabled = phase in Timeline.PHASE_CREEP..Timeline.PHASE_SURGE
-        if (phase == Timeline.PHASE_SHUTDOWN) {
-            // Thermal-kill: hard crash jolt as the picture starts to collapse.
-            engine.staticSnap()
-            engine.recoveryThud()
+        backCallback.isEnabled = phase in Timeline.PHASE_CREEP..Timeline.PHASE_REBOOT
+        when (phase) {
+            Timeline.PHASE_SHUTDOWN -> {
+                // Thermal-kill: hard crash jolt as the picture starts to collapse.
+                engine.staticSnap()
+                engine.recoveryThud()
+            }
+            Timeline.PHASE_JUMPSCARE -> engine.jumpscare()
+            else -> Unit
         }
     }
 
@@ -394,6 +416,7 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
             add("Shake surges:     $shakeSurges")
             add("Sensor blackouts: $proximityBlackouts")
             add("Fake dialog tap:  ${dialogChoice ?: "none"}")
+            add("Maze:             ${if (!mazeResolved) "not reached" else if (mazeWon) "solved" else "hit a wall"}")
             add("Network / files:  never used")
         }
         revealStats.text = lines.joinToString("\n")
@@ -443,6 +466,16 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
 
     override fun onHeavyTear() {
         if (screen == Screen.RUNNING) engine.surge()
+    }
+
+    override fun onMazeOutcome(win: Boolean) {
+        if (screen != Screen.RUNNING || mazeResolved) return
+        mazeResolved = true
+        mazeWon = win
+        // Win → straight to the fake reboot; lose → jumpscare first, then reboot.
+        val target = if (win) Timeline.REBOOT_START else Timeline.JUMPSCARE_START
+        val t = elapsed()
+        if (t < target) timeShiftMs += target - t
     }
 
     private fun onBackIntercepted() {
@@ -508,6 +541,13 @@ class MainActivity : AppCompatActivity(), ChaosCanvasView.Listener {
                     if ((t / RECOVERY_FLICKER_STEP_MS) % 2L == 0L) BRIGHTNESS_LOW else BRIGHTNESS_HIGH
                 else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
             }
+        } else if (phase == Timeline.PHASE_JUMPSCARE) {
+            // Hard strobe for the scare.
+            target = if ((t / 40L) % 2L == 0L) BRIGHTNESS_HIGH else BRIGHTNESS_DEEP_LOW
+        } else if (phase == Timeline.PHASE_REBOOT) {
+            // Screen "off" then a dim boot.
+            val local = t - Timeline.REBOOT_START
+            target = if (local < 500L) BRIGHTNESS_DEEP_LOW else BRIGHTNESS_LOW
         }
         setWindowBrightness(target)
     }
