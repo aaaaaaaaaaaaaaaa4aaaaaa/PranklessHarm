@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hz &amp; Thermal Calibrator</string>
+    <string name="setup_title">Display Hz &amp; Thermal\nStress Calibrator</string>
+    <string name="setup_subtitle">Panel refresh pacing, touch latency and thermal headroom</string>
+    <string name="section_device">DEVICE TELEMETRY</string>
+    <string name="label_device">Device</string>
+    <string name="label_android">Android</string>
+    <string name="label_hardware">Hardware</string>
+    <string name="label_ram">Memory (free / total)</string>
+    <string name="label_battery">Battery</string>
+    <string name="label_display">Panel refresh</string>
+    <string name="torch_option">Use the flash LED for photometric sync (optional)</string>
+    <string name="setup_note">The calibration takes about 30 seconds. Keep the device on a flat surface and don\'t interrupt it.</string>
+    <string name="run_calibration">Run Calibration</string>
+    <string name="torch_denied">Flash sync stays off. The calibration runs without it.</string>
+    <string name="reveal_title">Harmless Prank Simulation Complete</string>
+    <string name="reveal_body">Gotcha! Nothing on this phone was touched. There was no calibration, no crash and no recovery mode. Every glitch, the \"System UI isn\'t responding\" card and the \"No command.\" screen were drawn by this app.\n\nNo files were read or written, nothing was sent anywhere, and all sound, vibration and the flashlight are now off.</string>
+    <string name="run_again">Run Again</string>
+    <string name="exit">Exit</string>
+</resources>
